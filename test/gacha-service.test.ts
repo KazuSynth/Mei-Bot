@@ -253,7 +253,7 @@ describe('Anime Gacha Card Collectible System', () => {
     );
   });
 
-  it('enforces 5 rolls / 3h limit, 1 claim / 3h cooldown, 15s roller protection, 2m expiry, and atomic concurrent claims', async () => {
+  it('enforces 3 rolls / 15m limit, 1 claim / 30m cooldown, 15s roller protection, 2m expiry, and atomic concurrent claims', async () => {
     const db = new BotDatabase(':memory:');
     let now = 1_700_000_000_000;
     let pickCounter = 0;
@@ -276,19 +276,19 @@ describe('Anime Gacha Card Collectible System', () => {
     const userC = '5491133333333';
     const groupId = '12036300099@g.us';
 
-    // 1) User A performs 5 rolls -> all succeed, 6th roll is blocked until 3h reset
+    // 1) User A performs 3 rolls -> all succeed, 4th roll is blocked until 15m reset
     const rolledCards = [];
-    for (let i = 0; i < 5; i += 1) {
+    for (let i = 0; i < 3; i += 1) {
       const res = await gacha.rollCard(userA);
       assert.equal(res.status, 'rolled');
-      assert.equal(res.rollsLeft, 4 - i);
+      assert.equal(res.rollsLeft, 2 - i);
       assert.equal(res.imageBuffer.length, FAKE_JPEG.length);
       rolledCards.push(res.card);
     }
 
-    const sixth = await gacha.rollCard(userA);
-    assert.equal(sixth.status, 'no_rolls');
-    assert.equal(sixth.nextResetInMs > 0, true);
+    const fourth = await gacha.rollCard(userA);
+    assert.equal(fourth.status, 'no_rolls');
+    assert.equal(fourth.nextResetInMs > 0, true);
 
     // 2) Register drop #1 rolled by User A -> within first 15s, User B is blocked by roller protection
     gacha.registerActiveDrop({
@@ -346,11 +346,11 @@ describe('Anime Gacha Card Collectible System', () => {
     });
     assert.equal(expiredClaim.status, 'expired');
 
-    // 5) After 3 hours pass, User A's 5 rolls recharge AND winner's claim cooldown resets!
+    // 5) After 30m pass, User A's 3 rolls recharge (15m) AND winner's claim cooldown resets (30m)!
     now += Math.max(GACHA_ROLL_WINDOW_MS, GACHA_CLAIM_COOLDOWN_MS);
     const rechargedRoll = await gacha.rollCard(userA);
     assert.equal(rechargedRoll.status, 'rolled');
-    assert.equal(rechargedRoll.rollsLeft, 4);
+    assert.equal(rechargedRoll.rollsLeft, 2);
 
     gacha.registerActiveDrop({
       messageId: 'DROP_3',
@@ -465,7 +465,7 @@ describe('Anime Gacha Card Collectible System', () => {
     await router.handleMessage(rollA.msg);
     assert.equal(rollA.images.length, 1);
     const dropAId = rollA.images[0]!.id;
-    assert.equal(rollA.images[0]!.caption.includes('Tiradas restantes: *4/5*'), true);
+    assert.equal(rollA.images[0]!.caption.includes('Tiradas restantes: *2/3*'), true);
 
     const claimA = createMockRouterMessage(
       { chatId: groupId, senderId: userAJid, quotedMessageId: dropAId, text: '.c' },
@@ -564,6 +564,79 @@ describe('Anime Gacha Card Collectible System', () => {
     assert.equal(sellA.replies[0]?.includes('Vendiste'), true);
     assert.equal(db.listUserCards(userAPhone).length, 0);
     assert.equal(db.getUserGachaState(userAPhone).coins, userBCardBefore.value);
+
+    db.close();
+  });
+
+  it('automatically fails over to AniList GraphQL when Jikan is unreachable and caches cards', async () => {
+    const db = new BotDatabase(':memory:');
+    let jikanAttempts = 0;
+    let aniListAttempts = 0;
+
+    const failoverFetch = (async (input: string | URL | Request): Promise<Response> => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+
+      if (url.startsWith('https://api.jikan.moe/')) {
+        jikanAttempts += 1;
+        throw new Error('ConnectTimeoutError: api.jikan.moe unreachable');
+      }
+
+      if (url === 'https://graphql.anilist.co' || url === 'https://graphql.anilist.co/') {
+        aniListAttempts += 1;
+        return new Response(
+          JSON.stringify({
+            data: {
+              Page: {
+                characters: [
+                  {
+                    id: 127691,
+                    name: { full: 'Satoru Gojou' },
+                    favourites: 40_000,
+                    image: {
+                      large: 'https://s4.anilist.co/file/anilistcdn/character/large/b127691-test.jpg',
+                    },
+                    media: { nodes: [{ title: { romaji: 'Jujutsu Kaisen' } }] },
+                  },
+                ],
+              },
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+
+      if (url.startsWith('https://s4.anilist.co/')) {
+        return new Response(FAKE_JPEG, {
+          status: 200,
+          headers: { 'content-type': 'image/jpeg', 'content-length': String(FAKE_JPEG.length) },
+        });
+      }
+
+      return new Response('Not found', { status: 404 });
+    }) as typeof fetch;
+
+    const gacha = new GachaService({
+      db,
+      logger: createLogger('fatal'),
+      fetchFn: failoverFetch,
+      dnsResolver: PUBLIC_DNS,
+      jikanMinIntervalMs: 0,
+    });
+
+    // Roll 1: tries Jikan (fails, trips 3-min circuit breaker), immediately succeeds via AniList!
+    const r1 = await gacha.rollCard('5491111111111');
+    assert.equal(r1.status, 'rolled');
+    assert.equal(r1.card.name, 'Satoru Gojou');
+    assert.equal(r1.card.animeTitle, 'Jujutsu Kaisen');
+    assert.equal(r1.card.rarity, GachaRarity.Mitico);
+    assert.equal(jikanAttempts, 1);
+    assert.equal(aniListAttempts, 1);
+
+    // Roll 2: skips dead Jikan immediately thanks to circuit breaker!
+    const r2 = await gacha.rollCard('5491111111111');
+    assert.equal(r2.status, 'rolled');
+    assert.equal(jikanAttempts, 1);
+    assert.equal(aniListAttempts, 2);
 
     db.close();
   });

@@ -35,18 +35,23 @@ export const RARITY_TABLE: Record<GachaRarity, RarityInfo> = {
   mitico: { key: 'mitico', label: 'Mítico', emoji: '🔴', value: 2500 },
 };
 
-export const GACHA_MAX_ROLLS = 5;
-export const GACHA_ROLL_WINDOW_MS = 3 * 60 * 60 * 1000; // 3 hours
-export const GACHA_CLAIM_COOLDOWN_MS = 3 * 60 * 60 * 1000; // 3 hours
+export const GACHA_MAX_ROLLS = 3;
+export const GACHA_ROLL_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
+export const GACHA_CLAIM_COOLDOWN_MS = 30 * 60 * 1000; // 30 minutes
 export const GACHA_DROP_EXPIRY_MS = 2 * 60 * 1000; // 2 minutes
 export const GACHA_ROLLER_PROTECTION_MS = 15 * 1000; // 15 seconds
 export const GACHA_TRADE_EXPIRY_MS = 60 * 1000; // 60 seconds
 
 const JIKAN_BASE_URL = 'https://api.jikan.moe/v4';
+const ANILIST_GRAPHQL_URL = 'https://graphql.anilist.co';
 const JIKAN_MIN_INTERVAL_MS = 360; // <= 2.77 req/s (under Jikan's 3 req/s limit)
 const JIKAN_MAX_TOP_PAGE = 200;
-const JIKAN_TIMEOUT_MS = 10_000;
-const JIKAN_ENRICH_TIMEOUT_MS = 4_500;
+const JIKAN_TIMEOUT_MS = 4_500; // Fail fast to AniList fallback when Jikan is unreachable
+const JIKAN_CIRCUIT_COOLDOWN_MS = 3 * 60 * 1000; // Skip dead Jikan for 3 min before retrying
+const JIKAN_ENRICH_TIMEOUT_MS = 3_500;
+const ANILIST_TIMEOUT_MS = 8_000;
+const ANILIST_ID_OFFSET = 1_000_000_000;
+const ANILIST_FAV_SCALE = 2.5; // Align AniList favourites scale with MAL rarity thresholds
 const IMAGE_TIMEOUT_MS = 10_000;
 const MAX_CARD_IMAGE_BYTES = 5 * 1024 * 1024; // 5 MB safety cap
 const CACHE_WARM_THRESHOLD = 150;
@@ -54,7 +59,9 @@ const MAX_PENDING_DROPS = 500;
 const MAX_PENDING_TRADES = 200;
 
 const ALLOWED_JIKAN_HOSTS = new Set(['api.jikan.moe']);
+const ALLOWED_ANILIST_API_HOSTS = new Set(['graphql.anilist.co']);
 const ALLOWED_MAL_IMAGE_HOSTS = new Set(['cdn.myanimelist.net']);
+const ALLOWED_CARD_IMAGE_HOSTS = new Set(['cdn.myanimelist.net', 's4.anilist.co']);
 
 /**
  * Computes card rarity & coin value strictly from MyAnimeList character favorites.
@@ -124,6 +131,17 @@ export async function validateMalImageUrl(
   return validateAllowedHostHttpsUrl(rawUrl, ALLOWED_MAL_IMAGE_HOSTS, dnsResolver);
 }
 
+/**
+ * Anti-SSRF validator for card artwork URLs from official MAL (`cdn.myanimelist.net`)
+ * or AniList fallback (`s4.anilist.co`) CDNs only.
+ */
+export async function validateCardImageUrl(
+  rawUrl: string,
+  dnsResolver?: DnsResolver,
+): Promise<string> {
+  return validateAllowedHostHttpsUrl(rawUrl, ALLOWED_CARD_IMAGE_HOSTS, dnsResolver);
+}
+
 function isUsableMalImageUrl(rawUrl: string | undefined): rawUrl is string {
   if (!rawUrl || typeof rawUrl !== 'string') return false;
   if (!rawUrl.startsWith('https://cdn.myanimelist.net/')) return false;
@@ -132,6 +150,24 @@ function isUsableMalImageUrl(rawUrl: string | undefined): rawUrl is string {
     return false;
   }
   return true;
+}
+
+function isUsableAniListImageUrl(rawUrl: string | undefined): rawUrl is string {
+  if (!rawUrl || typeof rawUrl !== 'string') return false;
+  if (!rawUrl.startsWith('https://s4.anilist.co/')) return false;
+  const lower = rawUrl.toLowerCase();
+  if (lower.includes('/default.jpg') || lower.includes('/default.png')) {
+    return false;
+  }
+  return true;
+}
+
+interface AniListCharacterItem {
+  id?: number;
+  name?: { full?: string };
+  favourites?: number;
+  image?: { large?: string };
+  media?: { nodes?: Array<{ title?: { romaji?: string; english?: string } }> };
 }
 
 interface JikanTopCharacterItem {
@@ -234,9 +270,10 @@ export class GachaService {
   private readonly pendingDrops = new Map<string, PendingDrop>();
   private readonly pendingTrades = new Map<string, PendingTradeProposal>();
 
-  // Serialized rate limiter for Jikan API (strictly <= 3 req/s)
+  // Serialized rate limiter for Jikan API (strictly <= 3 req/s) + circuit breaker
   private jikanQueue: Promise<void> = Promise.resolve();
   private lastJikanRequestAt = 0;
+  private jikanUnhealthyUntil = 0;
 
   constructor(options: GachaServiceOptions) {
     this.db = options.db;
@@ -503,10 +540,11 @@ export class GachaService {
   }
 
   /**
-   * Downloads card artwork strictly from `cdn.myanimelist.net` into an ephemeral Buffer (zero disk I/O).
+   * Downloads card artwork strictly from allowlisted official CDNs (`cdn.myanimelist.net` / `s4.anilist.co`)
+   * into an ephemeral Buffer (zero disk I/O).
    */
   async downloadCardImage(imageUrl: string): Promise<Buffer> {
-    const safeUrl = await validateMalImageUrl(imageUrl, this.dnsResolver);
+    const safeUrl = await validateCardImageUrl(imageUrl, this.dnsResolver);
 
     let res: Response;
     try {
@@ -567,23 +605,45 @@ export class GachaService {
 
   private async pickRandomCharacterCard(): Promise<GachaCardCacheRecord> {
     const cachedCount = this.db.countCachedGachaCards();
-    const shouldQueryJikan = cachedCount < CACHE_WARM_THRESHOLD || this.randomIntFn(0, 100) < 35;
+    const shouldQueryRemote = cachedCount < CACHE_WARM_THRESHOLD || this.randomIntFn(0, 100) < 35;
 
     let selected: GachaCardCacheRecord | null = null;
+    const now = this.now();
 
-    if (shouldQueryJikan) {
-      try {
-        const page = this.randomIntFn(1, JIKAN_MAX_TOP_PAGE + 1);
-        const pageCards = await this.fetchTopCharactersPage(page);
-        if (pageCards.length > 0) {
-          this.db.upsertGachaCardsBatch(pageCards);
-          selected = pageCards[this.randomIntFn(0, pageCards.length)] ?? null;
+    if (shouldQueryRemote) {
+      const page = this.randomIntFn(1, JIKAN_MAX_TOP_PAGE + 1);
+
+      // 1) Primary: Jikan v4 (MyAnimeList), skipped briefly if circuit breaker tripped
+      if (now >= this.jikanUnhealthyUntil) {
+        try {
+          const pageCards = await this.fetchTopCharactersPage(page);
+          if (pageCards.length > 0) {
+            this.db.upsertGachaCardsBatch(pageCards);
+            selected = pageCards[this.randomIntFn(0, pageCards.length)] ?? null;
+          }
+        } catch (err) {
+          this.jikanUnhealthyUntil = this.now() + JIKAN_CIRCUIT_COOLDOWN_MS;
+          this.logger.warn(
+            { err: err instanceof Error ? err.message : 'unknown', cachedCount },
+            'Jikan /top/characters request failed; failing over to AniList GraphQL',
+          );
         }
-      } catch (err) {
-        this.logger.warn(
-          { err: err instanceof Error ? err.message : 'unknown', cachedCount },
-          'Jikan /top/characters request failed; attempting SQLite cache fallback',
-        );
+      }
+
+      // 2) Resilient fallback: AniList GraphQL API (Cloudflare-backed, returns anime title + image in 1 call)
+      if (!selected) {
+        try {
+          const aniCards = await this.fetchAniListCharactersPage(page);
+          if (aniCards.length > 0) {
+            this.db.upsertGachaCardsBatch(aniCards);
+            selected = aniCards[this.randomIntFn(0, aniCards.length)] ?? null;
+          }
+        } catch (err) {
+          this.logger.warn(
+            { err: err instanceof Error ? err.message : 'unknown', cachedCount },
+            'AniList fallback failed; attempting SQLite cache fallback',
+          );
+        }
       }
     }
 
@@ -594,13 +654,13 @@ export class GachaService {
     if (!selected) {
       throw new AppError(
         'JIKAN_UNAVAILABLE',
-        'Jikan API failed and cache is empty',
-        '⚠️ No pude conectar con Jikan (MyAnimeList) ahora mismo. Intenta en unos segundos (no gastaste tu tirada).',
+        'Both Jikan and AniList APIs failed and cache is empty',
+        '⚠️ No pude conectar con los servidores de cartas ahora mismo. Revisa tu conexión e intenta en unos segundos (no gastaste tu tirada).',
       );
     }
 
-    // Best-effort enrichment for anime/manga title if not yet cached
-    if (!selected.animeTitle) {
+    // Best-effort enrichment for MAL cards missing anime/manga title (only while Jikan is healthy)
+    if (!selected.animeTitle && selected.malId < ANILIST_ID_OFFSET && this.now() >= this.jikanUnhealthyUntil) {
       const enrichedTitle = await this.tryFetchCharacterPrimaryTitle(selected.malId);
       if (enrichedTitle) {
         const updated: GachaCardCacheRecord = {
@@ -614,6 +674,85 @@ export class GachaService {
     }
 
     return selected;
+  }
+
+  private async fetchAniListCharactersPage(page: number): Promise<GachaCardCacheRecord[]> {
+    const url = await validateAllowedHostHttpsUrl(
+      ANILIST_GRAPHQL_URL,
+      ALLOWED_ANILIST_API_HOSTS,
+      this.dnsResolver,
+    );
+
+    const query = `query ($page: Int!) {
+      Page(page: $page, perPage: 25) {
+        characters(sort: FAVOURITES_DESC) {
+          id
+          name { full }
+          favourites
+          image { large }
+          media(perPage: 1, sort: POPULARITY_DESC) {
+            nodes { title { romaji english } }
+          }
+        }
+      }
+    }`;
+
+    const res = await this.fetchFn(url, {
+      method: 'POST',
+      redirect: 'error',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        'User-Agent': 'Mei-Bot/1.0',
+      },
+      body: JSON.stringify({ query, variables: { page } }),
+      signal: AbortSignal.timeout(ANILIST_TIMEOUT_MS),
+    });
+
+    if (!res.ok) {
+      throw new Error(`AniList HTTP ${res.status}`);
+    }
+
+    const payload = (await res.json()) as {
+      data?: { Page?: { characters?: AniListCharacterItem[] } };
+    };
+    const items = Array.isArray(payload?.data?.Page?.characters)
+      ? payload.data.Page.characters
+      : [];
+    const now = this.now();
+    const cards: GachaCardCacheRecord[] = [];
+
+    for (const item of items) {
+      const rawId = typeof item.id === 'number' ? Math.trunc(item.id) : 0;
+      const name = typeof item.name?.full === 'string' ? item.name.full.trim() : '';
+      const imageUrl = item.image?.large;
+      if (rawId <= 0 || !name || !isUsableAniListImageUrl(imageUrl)) {
+        continue;
+      }
+      const rawFavs =
+        typeof item.favourites === 'number' && Number.isFinite(item.favourites)
+          ? Math.max(0, Math.trunc(item.favourites))
+          : 0;
+      const scaledFavs = Math.round(rawFavs * ANILIST_FAV_SCALE);
+      const rarity = calculateRarityFromFavorites(scaledFavs);
+      const mediaTitle =
+        item.media?.nodes?.[0]?.title?.romaji?.trim() ??
+        item.media?.nodes?.[0]?.title?.english?.trim() ??
+        null;
+
+      cards.push({
+        malId: ANILIST_ID_OFFSET + rawId,
+        name: name.slice(0, 100),
+        animeTitle: mediaTitle ? mediaTitle.slice(0, 120) : null,
+        imageUrl,
+        favorites: scaledFavs,
+        rarity: rarity.key,
+        value: rarity.value,
+        cachedAt: now,
+      });
+    }
+
+    return cards;
   }
 
   private async fetchTopCharactersPage(page: number): Promise<GachaCardCacheRecord[]> {

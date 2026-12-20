@@ -1474,7 +1474,7 @@ export class MessageRouter {
         return;
       case 'cooldown':
         await msg.replyText(
-          `⏳ *${username}*, solo puedes reclamar *1 carta cada 3 horas*. Te faltan *${formatDurationCompact(outcome.retryAfterMs)}*.`,
+          `⏳ *${username}*, solo puedes reclamar *1 carta cada 30 minutos*. Te faltan *${formatDurationCompact(outcome.retryAfterMs)}*.`,
         );
         return;
       case 'claimed': {

@@ -235,7 +235,7 @@ export class BotDatabase {
 
       CREATE TABLE IF NOT EXISTS user_gacha_state (
         user_phone TEXT PRIMARY KEY,
-        rolls_left INTEGER NOT NULL DEFAULT 5,
+        rolls_left INTEGER NOT NULL DEFAULT 3,
         last_roll_reset INTEGER NOT NULL DEFAULT 0,
         last_claim_at INTEGER NOT NULL DEFAULT 0,
         coins INTEGER NOT NULL DEFAULT 0
@@ -906,7 +906,7 @@ export class BotDatabase {
     };
   }
 
-  getUserGachaState(userPhone: string, maxRolls = 5): UserGachaStateRecord {
+  getUserGachaState(userPhone: string, maxRolls = 3): UserGachaStateRecord {
     const canonical = normalizeCanonicalUserId(userPhone);
     const row = this.db
       .prepare(
@@ -950,7 +950,7 @@ export class BotDatabase {
     this.db.exec('BEGIN IMMEDIATE;');
     try {
       const state = this.getUserGachaState(canonical, maxRolls);
-      let rollsLeft = state.rollsLeft;
+      let rollsLeft = Math.min(state.rollsLeft, maxRolls);
       let lastRollReset = state.lastRollReset;
 
       if (lastRollReset === 0 || now - lastRollReset >= windowMs) {
@@ -1088,7 +1088,7 @@ export class BotDatabase {
     }));
   }
 
-  sellUserCardAtomically(userPhone: string, cardId: number, maxRolls = 5): AtomicSellResult {
+  sellUserCardAtomically(userPhone: string, cardId: number, maxRolls = 3): AtomicSellResult {
     const canonical = normalizeCanonicalUserId(userPhone);
     this.db.exec('BEGIN IMMEDIATE;');
     try {

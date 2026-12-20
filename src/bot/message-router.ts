@@ -3,6 +3,13 @@ import { AiProvider, type BinaryStatus } from '../config/config.ts';
 import { normalizeCanonicalUserId } from '../db/database.ts';
 import type { AuthService } from '../security/auth-service.ts';
 import { extractUrlFromArgs, VideoPlatform } from '../security/url-validator.ts';
+import {
+  formatDurationCompact,
+  GACHA_MAX_ROLLS,
+  getRarityInfo,
+  parseRarityFilter,
+  type GachaService,
+} from '../services/gacha-service.ts';
 import type { GeminiChatService } from '../services/gemini-service.ts';
 import { MEI_MESSAGES } from '../services/mei-persona.ts';
 import type { StickerService } from '../services/sticker-service.ts';
@@ -32,6 +39,7 @@ export interface IncomingBotMessage {
   botMentionTokens: string[];
   mentionedJids: string[];
   quotedSenderId?: string;
+  quotedMessageId?: string;
   text: string;
   directMediaKind: IncomingMediaSlot;
   quotedMediaKind: IncomingMediaSlot;
@@ -39,10 +47,11 @@ export interface IncomingBotMessage {
   downloadQuotedMedia: () => Promise<Buffer | null>;
   getProfilePicture: (target: 'bot' | 'sender') => Promise<Buffer | null>;
   getGroupName: (groupId: string) => Promise<string | null>;
+  resolveGroupParticipantPhone?: (groupId: string, jid: string) => Promise<string | null>;
   leaveGroup: (groupId: string) => Promise<void>;
   sendMessageToChat: (chatId: string, text: string) => Promise<void>;
   replyText: (text: string, mentions?: string[]) => Promise<void>;
-  replyImage: (image: Buffer, caption: string, mentions?: string[]) => Promise<void>;
+  replyImage: (image: Buffer, caption: string, mentions?: string[]) => Promise<string | null | void>;
   replySticker: (webp: Buffer, options?: StickerSendOptions) => Promise<void>;
   replyVideo: (mp4: Buffer, caption?: string) => Promise<void>;
   sendTyping: (active: boolean) => Promise<void>;
@@ -65,6 +74,7 @@ export interface MessageRouterOptions {
   gemini: GeminiChatService;
   stickers: StickerService;
   videos: VideoDownloaderService;
+  gacha?: GachaService;
   logger: Logger;
   startedAt: number;
   getBinariesStatus: () => BinaryStatus;
@@ -112,6 +122,7 @@ export class MessageRouter {
   private readonly gemini: GeminiChatService;
   private readonly stickers: StickerService;
   private readonly videos: VideoDownloaderService;
+  private readonly gacha?: GachaService;
   private readonly logger: Logger;
   private readonly startedAt: number;
   private readonly getBinariesStatus: () => BinaryStatus;
@@ -131,6 +142,7 @@ export class MessageRouter {
     this.gemini = options.gemini;
     this.stickers = options.stickers;
     this.videos = options.videos;
+    this.gacha = options.gacha;
     this.logger = options.logger;
     this.startedAt = options.startedAt;
     this.getBinariesStatus = options.getBinariesStatus;
@@ -1011,6 +1023,34 @@ export class MessageRouter {
         return;
       }
 
+      case CommandName.Roll:
+        await this.handleGachaRollCommand(msg);
+        return;
+
+      case CommandName.Claim:
+        await this.handleGachaClaimCommand(msg);
+        return;
+
+      case CommandName.Inventory:
+        await this.handleGachaInventoryCommand(msg, args);
+        return;
+
+      case CommandName.Card:
+        await this.handleGachaCardCommand(msg, args);
+        return;
+
+      case CommandName.Sell:
+        await this.handleGachaSellCommand(msg, args);
+        return;
+
+      case CommandName.Trade:
+        await this.handleGachaTradeCommand(msg, args);
+        return;
+
+      case CommandName.AcceptTrade:
+        await this.handleGachaAcceptTradeCommand(msg);
+        return;
+
       case CommandName.Start:
       case CommandName.Admin:
       case CommandName.Ls:
@@ -1347,6 +1387,398 @@ export class MessageRouter {
       `• Charla continua aquí: ${chatActive ? 'Activa 💬' : 'En pausa 💤'}`,
       `• FFmpeg: ${bins.ffmpeg.available ? '✅' : '❌'} | yt-dlp: ${bins.ytDlp.available ? '✅' : '⚠️'}`,
     ].join('\n');
+  }
+
+  private async handleGachaRollCommand(msg: IncomingBotMessage): Promise<void> {
+    if (!this.gacha) {
+      await msg.replyText('El minijuego de cartas no esta activado en esta instancia.');
+      return;
+    }
+
+    const canonicalUserId = normalizeCanonicalUserId(msg.senderId, msg.senderAltId);
+    const username = this.gemini.getRegisteredUsername(msg.senderId, msg.senderAltId) ?? 'Usuario';
+
+    await msg.sendTyping(true);
+    try {
+      const outcome = await this.gacha.rollCard(canonicalUserId);
+      if (outcome.status === 'no_rolls') {
+        await msg.replyText(
+          `🎲 *${username}*, ya gastaste tus *${GACHA_MAX_ROLLS} tiradas*. Vuelve a intentarlo en *${formatDurationCompact(outcome.nextResetInMs)}*.`,
+        );
+        return;
+      }
+
+      const rarity = getRarityInfo(outcome.card.rarity);
+      const favsFormatted = outcome.card.favorites.toLocaleString('en-US');
+      const valueFormatted = outcome.card.value.toLocaleString('en-US');
+
+      const lines = [
+        `✨ *${outcome.card.name}*`,
+        ...(outcome.card.animeTitle ? [`📺 *Obra:* ${outcome.card.animeTitle}`] : []),
+        `${rarity.emoji} *Rareza:* ${rarity.label}`,
+        `❤️ *Favoritos MAL:* ${favsFormatted}`,
+        `🪙 *Valor:* ${valueFormatted} monedas`,
+        '',
+        `Responde a esta foto con \`.c\` para reclamarla (15s de protección para *${username}*, expira en 2 min).`,
+        `🎲 Tiradas restantes: *${outcome.rollsLeft}/${GACHA_MAX_ROLLS}* · Recarga en ${formatDurationCompact(outcome.nextResetInMs)}`,
+      ];
+
+      const sentMsgId = await msg.replyImage(outcome.imageBuffer, lines.join('\n'));
+      if (typeof sentMsgId === 'string' && sentMsgId.length > 0) {
+        this.gacha.registerActiveDrop({
+          messageId: sentMsgId,
+          chatId: msg.chatId,
+          card: outcome.card,
+          rollerPhone: canonicalUserId,
+        });
+      }
+    } finally {
+      await msg.sendTyping(false);
+    }
+  }
+
+  private async handleGachaClaimCommand(msg: IncomingBotMessage): Promise<void> {
+    if (!this.gacha) {
+      await msg.replyText('El minijuego de cartas no esta activado en esta instancia.');
+      return;
+    }
+
+    if (!msg.quotedMessageId) {
+      await msg.replyText('🃏 Responde directamente a la foto de una carta tirada con `.r` usando `.c` para reclamarla.');
+      return;
+    }
+
+    const canonicalUserId = normalizeCanonicalUserId(msg.senderId, msg.senderAltId);
+    const username = this.gemini.getRegisteredUsername(msg.senderId, msg.senderAltId) ?? 'Usuario';
+
+    const outcome = this.gacha.claimDrop({
+      messageId: msg.quotedMessageId,
+      chatId: msg.chatId,
+      claimerPhone: canonicalUserId,
+    });
+
+    switch (outcome.status) {
+      case 'not_found':
+        await msg.replyText('Esa no es una carta activa para reclamar (o ya expiró hace rato).');
+        return;
+      case 'expired':
+        await msg.replyText('⏱️ Demasiado tarde, esa carta expiró tras 2 minutos sin reclamarse.');
+        return;
+      case 'already_claimed':
+        await msg.replyText('😅 Te ganaron: esa carta ya fue reclamada.');
+        return;
+      case 'roller_protected':
+        await msg.replyText(
+          `🛡️ Espera *${outcome.retryAfterSeconds}s*: durante los primeros 15 segundos solo quien usó \`.r\` puede reclamarla.`,
+        );
+        return;
+      case 'cooldown':
+        await msg.replyText(
+          `⏳ *${username}*, solo puedes reclamar *1 carta cada 3 horas*. Te faltan *${formatDurationCompact(outcome.retryAfterMs)}*.`,
+        );
+        return;
+      case 'claimed': {
+        const rarity = getRarityInfo(outcome.card.rarity);
+        await msg.replyText(
+          `🎉 *${username}* reclamó a ${rarity.emoji} *${outcome.card.name}* (*${rarity.label}* · ${outcome.card.value.toLocaleString('en-US')} 🪙)! Revisa tu colección con \`.inv\`.`,
+        );
+        return;
+      }
+    }
+  }
+
+  private async handleGachaInventoryCommand(msg: IncomingBotMessage, rawArgs: string): Promise<void> {
+    if (!this.gacha) {
+      await msg.replyText('El minijuego de cartas no esta activado en esta instancia.');
+      return;
+    }
+
+    const filterArg = rawArgs.trim();
+    const rarityFilter = filterArg ? parseRarityFilter(filterArg) : null;
+    if (filterArg && !rarityFilter) {
+      await msg.replyText(
+        'Rareza no válida. Usa: `comun`, `raro`, `epico`, `legendario` o `mitico` (ej. `.inv legendario`).',
+      );
+      return;
+    }
+
+    const canonicalUserId = normalizeCanonicalUserId(msg.senderId, msg.senderAltId);
+    const username = this.gemini.getRegisteredUsername(msg.senderId, msg.senderAltId) ?? 'Usuario';
+    const inv = this.gacha.getInventory(canonicalUserId, rarityFilter ?? undefined);
+
+    const header = [
+      `🎒 *Colección de ${username}*`,
+      `🃏 *Cartas:* ${inv.totalCards} · 🪙 *Monedas:* ${inv.coins.toLocaleString('en-US')}`,
+    ];
+    if (rarityFilter) {
+      const info = getRarityInfo(rarityFilter);
+      header.push(`🔎 *Filtro:* ${info.emoji} ${info.label} (${inv.items.length})`);
+    }
+
+    if (inv.items.length === 0) {
+      header.push(
+        '',
+        rarityFilter
+          ? 'No tienes cartas de esa rareza todavía.'
+          : 'Todavía no tienes cartas. Usa `.r` para tirar y `.c` respondiendo a la carta para reclamarla.',
+      );
+      await msg.replyText(header.join('\n'));
+      return;
+    }
+
+    const MAX_DISPLAY = 45;
+    const shown = inv.items.slice(0, MAX_DISPLAY);
+    const cardLines = shown.map(({ slot, card }) => {
+      const rarity = getRarityInfo(card.rarity);
+      return `*${slot}.* ${rarity.emoji} *${card.name}* — ${card.value.toLocaleString('en-US')} 🪙 (${card.favorites.toLocaleString('en-US')} ❤️)`;
+    });
+
+    if (inv.items.length > MAX_DISPLAY) {
+      cardLines.push(
+        `_…y ${inv.items.length - MAX_DISPLAY} carta(s) más. Filtra con \`.inv <rareza>\`._`,
+      );
+    }
+
+    await msg.replyText(
+      [
+        ...header,
+        '',
+        ...cardLines,
+        '',
+        'Usa `.card <nº>` para ver la foto o `.vender <nº>` para venderla.',
+      ].join('\n'),
+    );
+  }
+
+  private async handleGachaCardCommand(msg: IncomingBotMessage, rawArgs: string): Promise<void> {
+    if (!this.gacha) {
+      await msg.replyText('El minijuego de cartas no esta activado en esta instancia.');
+      return;
+    }
+
+    const trimmed = rawArgs.trim();
+    if (!/^\d{1,5}$/.test(trimmed)) {
+      await msg.replyText('Indica el número de tu carta: `.card <nº>` (revisa `.inv`).');
+      return;
+    }
+
+    const slotNumber = Number.parseInt(trimmed, 10);
+    const canonicalUserId = normalizeCanonicalUserId(msg.senderId, msg.senderAltId);
+    const username = this.gemini.getRegisteredUsername(msg.senderId, msg.senderAltId) ?? 'Usuario';
+
+    await msg.sendTyping(true);
+    try {
+      const found = await this.gacha.getCardForDisplay(canonicalUserId, slotNumber);
+      if (!found) {
+        await msg.replyText(`No encontré la carta *#${slotNumber}* en tu inventario (\`.inv\`).`);
+        return;
+      }
+
+      const rarity = getRarityInfo(found.card.rarity);
+      const caption = [
+        `🃏 *Carta #${found.slot} — ${found.card.name}*`,
+        ...(found.card.animeTitle ? [`📺 *Obra:* ${found.card.animeTitle}`] : []),
+        `${rarity.emoji} *Rareza:* ${rarity.label}`,
+        `❤️ *Favoritos MAL:* ${found.card.favorites.toLocaleString('en-US')}`,
+        `🪙 *Valor:* ${found.card.value.toLocaleString('en-US')} monedas`,
+        `👤 *Colección de:* ${username}`,
+      ].join('\n');
+
+      await msg.replyImage(found.imageBuffer, caption);
+    } finally {
+      await msg.sendTyping(false);
+    }
+  }
+
+  private async handleGachaSellCommand(msg: IncomingBotMessage, rawArgs: string): Promise<void> {
+    if (!this.gacha) {
+      await msg.replyText('El minijuego de cartas no esta activado en esta instancia.');
+      return;
+    }
+
+    const trimmed = rawArgs.trim();
+    if (!/^\d{1,5}$/.test(trimmed)) {
+      await msg.replyText('Indica el número de la carta a vender: `.vender <nº>` (revisa `.inv`).');
+      return;
+    }
+
+    const slotNumber = Number.parseInt(trimmed, 10);
+    const canonicalUserId = normalizeCanonicalUserId(msg.senderId, msg.senderAltId);
+    const outcome = this.gacha.sellCard(canonicalUserId, slotNumber);
+
+    if (outcome.status === 'not_found') {
+      await msg.replyText(`No encontré la carta *#${slotNumber}* en tu colección.`);
+      return;
+    }
+
+    const rarity = getRarityInfo(outcome.card.rarity);
+    await msg.replyText(
+      `💰 Vendiste a ${rarity.emoji} *${outcome.card.name}* por *+${outcome.card.value.toLocaleString('en-US')} monedas*.\n🪙 Saldo actual: *${outcome.newCoins.toLocaleString('en-US')} monedas*.`,
+    );
+  }
+
+  private async handleGachaTradeCommand(msg: IncomingBotMessage, rawArgs: string): Promise<void> {
+    if (!this.gacha) {
+      await msg.replyText('El minijuego de cartas no esta activado en esta instancia.');
+      return;
+    }
+
+    if (!msg.isGroup) {
+      await msg.replyText('🤝 Los intercambios (`.trade`) solo funcionan dentro de grupos.');
+      return;
+    }
+
+    const match = /^(.*)\s+(\d{1,5})\s+(\d{1,5})$/.exec(rawArgs.trim());
+    if (!match) {
+      await msg.replyText(
+        'Uso: `.trade @usuario <tu_nº> <su_nº>`\nEjemplo: `.trade @usuario 2 1` (tu carta #2 por su carta #1).',
+      );
+      return;
+    }
+
+    const targetToken = (match[1] ?? '').trim();
+    const proposerSlot = Number.parseInt(match[2] ?? '0', 10);
+    const targetSlot = Number.parseInt(match[3] ?? '0', 10);
+
+    const targetPhone = await this.resolveTradeTargetPhone(msg, targetToken);
+    if (!targetPhone) {
+      await msg.replyText(
+        'No pude identificar al usuario destino. Menciónalo con `@usuario` o usa su username registrado.',
+      );
+      return;
+    }
+
+    if (!this.gemini.isUserRegistered(targetPhone)) {
+      await msg.replyText('Esa persona todavía no está registrada con `.user`.');
+      return;
+    }
+
+    const proposerPhone = normalizeCanonicalUserId(msg.senderId, msg.senderAltId);
+    const proposerName = this.gemini.getRegisteredUsername(msg.senderId, msg.senderAltId) ?? 'Usuario';
+    const targetName = this.gemini.getRegisteredUsername(targetPhone) ?? 'Usuario';
+
+    const outcome = this.gacha.proposeTrade({
+      chatId: msg.chatId,
+      proposerPhone,
+      targetPhone,
+      proposerSlot,
+      targetSlot,
+    });
+
+    if (outcome.status === 'self_trade') {
+      await msg.replyText('No puedes intercambiar cartas contigo mismo.');
+      return;
+    }
+    if (outcome.status === 'proposer_card_not_found') {
+      await msg.replyText(`No tienes ninguna carta en la posición *#${proposerSlot}* (\`.inv\`).`);
+      return;
+    }
+    if (outcome.status === 'target_card_not_found') {
+      await msg.replyText(`*${targetName}* no tiene ninguna carta en la posición *#${targetSlot}*.`);
+      return;
+    }
+
+    const rA = getRarityInfo(outcome.trade.proposerCard.rarity);
+    const rB = getRarityInfo(outcome.trade.targetCard.rarity);
+    const mentionJid = this.pickNonBotMentionJid(msg);
+
+    await msg.replyText(
+      [
+        '🤝 *Propuesta de intercambio*',
+        `• *${proposerName}* ofrece: ${rA.emoji} *${outcome.trade.proposerCard.name}* (#${proposerSlot})`,
+        `• *${targetName}* entrega: ${rB.emoji} *${outcome.trade.targetCard.name}* (#${targetSlot})`,
+        '',
+        `*${targetName}*, manda \`.aceptar\` en los próximos *60 segundos* para confirmar.`,
+      ].join('\n'),
+      mentionJid ? [mentionJid] : undefined,
+    );
+  }
+
+  private async handleGachaAcceptTradeCommand(msg: IncomingBotMessage): Promise<void> {
+    if (!this.gacha) {
+      await msg.replyText('El minijuego de cartas no esta activado en esta instancia.');
+      return;
+    }
+
+    if (!msg.isGroup) {
+      await msg.replyText('🤝 Los intercambios solo se confirman dentro del grupo donde se propusieron.');
+      return;
+    }
+
+    const acceptorPhone = normalizeCanonicalUserId(msg.senderId, msg.senderAltId);
+    const outcome = this.gacha.acceptTrade({
+      chatId: msg.chatId,
+      acceptorPhone,
+    });
+
+    if (outcome.status === 'no_pending_trade') {
+      await msg.replyText('No tienes ninguna propuesta de intercambio pendiente en este grupo.');
+      return;
+    }
+    if (outcome.status === 'expired') {
+      await msg.replyText('⏱️ La propuesta de intercambio expiró (dura 60 segundos). Pidan un nuevo `.trade`.');
+      return;
+    }
+    if (outcome.status === 'cards_changed') {
+      await msg.replyText('⚠️ El intercambio se canceló porque una de las cartas ya no está disponible.');
+      return;
+    }
+
+    const proposerName = this.gemini.getRegisteredUsername(outcome.trade.proposerPhone) ?? 'Usuario';
+    const targetName = this.gemini.getRegisteredUsername(outcome.trade.targetPhone) ?? 'Usuario';
+    const rA = getRarityInfo(outcome.trade.proposerCard.rarity);
+    const rB = getRarityInfo(outcome.trade.targetCard.rarity);
+
+    await msg.replyText(
+      [
+        '✅ *¡Intercambio completado!*',
+        `• *${proposerName}* recibió a ${rB.emoji} *${outcome.trade.targetCard.name}*`,
+        `• *${targetName}* recibió a ${rA.emoji} *${outcome.trade.proposerCard.name}*`,
+      ].join('\n'),
+    );
+  }
+
+  private pickNonBotMentionJid(msg: IncomingBotMessage): string | null {
+    const botSet = new Set(msg.botMentionTokens);
+    return (
+      msg.mentionedJids.find((j) => {
+        const u = (j.split(':')[0] ?? j).split('@')[0] ?? j;
+        return !botSet.has(u);
+      }) ?? null
+    );
+  }
+
+  private async resolveTradeTargetPhone(
+    msg: IncomingBotMessage,
+    targetToken: string,
+  ): Promise<string | null> {
+    const mentionedJid = this.pickNonBotMentionJid(msg);
+    if (mentionedJid) {
+      if (msg.isGroup && msg.resolveGroupParticipantPhone) {
+        const resolved = await msg.resolveGroupParticipantPhone(msg.chatId, mentionedJid);
+        if (resolved) {
+          return resolved;
+        }
+      }
+      return normalizeCanonicalUserId(mentionedJid);
+    }
+
+    const cleanToken = targetToken.replace(/^@/, '').trim();
+    if (!cleanToken) {
+      return null;
+    }
+
+    const byUsername = this.gemini.findUserByUsername(cleanToken);
+    if (byUsername) {
+      return byUsername.userId;
+    }
+
+    const digits = cleanToken.replace(/[^\d]/g, '');
+    if (digits.length >= 7 && digits.length <= 15) {
+      return digits;
+    }
+
+    return null;
   }
 
   private async handleError(msg: IncomingBotMessage, err: unknown): Promise<void> {

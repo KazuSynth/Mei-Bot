@@ -571,6 +571,7 @@ export class WhatsAppBotClient {
           botMentionTokens: botIds,
           mentionedJids,
           quotedSenderId: quotedParticipant,
+          quotedMessageId: ctx?.stanzaId ?? undefined,
           text,
           directMediaKind,
           quotedMediaKind,
@@ -590,6 +591,36 @@ export class WhatsAppBotClient {
               return null;
             }
           },
+          resolveGroupParticipantPhone: async (groupId, targetJid) => {
+            const targetUser = normalizeJidUser(targetJid);
+            if (targetJid.toLowerCase().endsWith('@s.whatsapp.net') && /^\d{7,15}$/.test(targetUser)) {
+              return targetUser;
+            }
+            try {
+              const meta = await sock.groupMetadata(groupId);
+              const found = meta.participants.find((p) => {
+                const idUser = normalizeJidUser(p.id);
+                const lidUser = p.lid ? normalizeJidUser(p.lid) : '';
+                const pnUser = p.phoneNumber ? normalizeJidUser(p.phoneNumber) : '';
+                return idUser === targetUser || lidUser === targetUser || pnUser === targetUser;
+              });
+              if (found?.phoneNumber) {
+                const digits = normalizeJidUser(found.phoneNumber).replace(/[^\d]/g, '');
+                if (digits.length >= 7 && digits.length <= 15) {
+                  return digits;
+                }
+              }
+              if (found?.id && found.id.toLowerCase().endsWith('@s.whatsapp.net')) {
+                const digits = normalizeJidUser(found.id).replace(/[^\d]/g, '');
+                if (digits.length >= 7 && digits.length <= 15) {
+                  return digits;
+                }
+              }
+            } catch {
+              // Fallback to raw JID
+            }
+            return null;
+          },
           leaveGroup: async (groupId) => {
             await sock.groupLeave(groupId);
           },
@@ -608,7 +639,9 @@ export class WhatsAppBotClient {
               { image, caption, mentions, jpegThumbnail },
               { quoted: rawMsg },
             );
-            this.trackSentId(sent?.key?.id);
+            const sentId = sent?.key?.id ?? null;
+            this.trackSentId(sentId);
+            return sentId;
           },
           replySticker: async (webp, options?: StickerSendOptions) => {
             if (options?.sound) {

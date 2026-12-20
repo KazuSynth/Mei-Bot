@@ -48,6 +48,34 @@ describe('Command Parser', () => {
       args: 'Kazu',
       raw: '.user Kazu',
     });
+    assert.deepEqual(parseCommand('.r'), { name: CommandName.Roll, args: '', raw: '.r' });
+    assert.deepEqual(parseCommand('.c'), { name: CommandName.Claim, args: '', raw: '.c' });
+    assert.deepEqual(parseCommand('.inv legendario'), {
+      name: CommandName.Inventory,
+      args: 'legendario',
+      raw: '.inv legendario',
+    });
+    assert.deepEqual(parseCommand('.coleccion'), {
+      name: CommandName.Inventory,
+      args: '',
+      raw: '.coleccion',
+    });
+    assert.deepEqual(parseCommand('.card 3'), { name: CommandName.Card, args: '3', raw: '.card 3' });
+    assert.deepEqual(parseCommand('.vender 2'), {
+      name: CommandName.Sell,
+      args: '2',
+      raw: '.vender 2',
+    });
+    assert.deepEqual(parseCommand('.trade @Sofia 2 1'), {
+      name: CommandName.Trade,
+      args: '@Sofia 2 1',
+      raw: '.trade @Sofia 2 1',
+    });
+    assert.deepEqual(parseCommand('.aceptar'), {
+      name: CommandName.AcceptTrade,
+      args: '',
+      raw: '.aceptar',
+    });
   });
 
   it('ignores normal text, ellipses, numbers, removed aliases, and unknown commands', () => {

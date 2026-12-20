@@ -15,6 +15,7 @@ import {
   vaultExists,
   type VaultPayload,
 } from './security/vault.ts';
+import { GachaService } from './services/gacha-service.ts';
 import { createGoogleGenAiAdapter, GeminiChatService } from './services/gemini-service.ts';
 import { createOpenAiCompatibleLocalAdapter } from './services/local-llm-adapter.ts';
 import { StickerService } from './services/sticker-service.ts';
@@ -216,11 +217,17 @@ async function main(): Promise<void> {
     logger,
   });
 
+  const gachaService = new GachaService({
+    db,
+    logger,
+  });
+
   const router = new MessageRouter({
     auth: authService,
     gemini: geminiService,
     stickers: stickerService,
     videos: videoDownloader,
+    gacha: gachaService,
     logger,
     startedAt,
     getBinariesStatus: () => binaries,

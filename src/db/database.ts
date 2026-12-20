@@ -47,6 +47,56 @@ export interface UserTempBan {
   createdAt: number;
 }
 
+export interface GachaCardCacheRecord {
+  malId: number;
+  name: string;
+  animeTitle: string | null;
+  imageUrl: string;
+  favorites: number;
+  rarity: string;
+  value: number;
+  cachedAt: number;
+}
+
+export interface UserCardRecord {
+  id: number;
+  userPhone: string;
+  malId: number;
+  chatId: string;
+  obtainedAt: number;
+  name: string;
+  animeTitle: string | null;
+  imageUrl: string;
+  favorites: number;
+  rarity: string;
+  value: number;
+}
+
+export interface UserGachaStateRecord {
+  userPhone: string;
+  rollsLeft: number;
+  lastRollReset: number;
+  lastClaimAt: number;
+  coins: number;
+}
+
+export type ConsumeRollResult =
+  | { ok: true; rollsLeft: number; nextResetInMs: number }
+  | { ok: false; rollsLeft: 0; nextResetInMs: number };
+
+export type AtomicClaimResult =
+  | { status: 'claimed'; cardId: number; obtainedAt: number }
+  | { status: 'cooldown'; retryAfterMs: number }
+  | { status: 'already_claimed' };
+
+export type AtomicSellResult =
+  | { status: 'sold'; card: UserCardRecord; newCoins: number }
+  | { status: 'not_found' };
+
+export type AtomicTradeResult =
+  | { status: 'traded' }
+  | { status: 'invalid_ownership' };
+
 export type RegisterUniqueUserResult =
   | { status: 'ok'; userId: string; username: string; isNew: boolean }
   | { status: 'taken'; ownerUserId: string };
@@ -159,6 +209,36 @@ export class BotDatabase {
         banned_until INTEGER NOT NULL,
         banned_by TEXT NOT NULL,
         created_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS gacha_cards_cache (
+        mal_id INTEGER PRIMARY KEY,
+        name TEXT NOT NULL,
+        anime_title TEXT,
+        image_url TEXT NOT NULL,
+        favorites INTEGER NOT NULL,
+        rarity TEXT NOT NULL,
+        value INTEGER NOT NULL,
+        cached_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS user_cards (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_phone TEXT NOT NULL,
+        mal_id INTEGER NOT NULL REFERENCES gacha_cards_cache(mal_id),
+        chat_id TEXT NOT NULL,
+        obtained_at INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_user_cards_owner
+        ON user_cards (user_phone, obtained_at ASC, id ASC);
+
+      CREATE TABLE IF NOT EXISTS user_gacha_state (
+        user_phone TEXT PRIMARY KEY,
+        rolls_left INTEGER NOT NULL DEFAULT 5,
+        last_roll_reset INTEGER NOT NULL DEFAULT 0,
+        last_claim_at INTEGER NOT NULL DEFAULT 0,
+        coins INTEGER NOT NULL DEFAULT 0
       );
 
       CREATE TABLE IF NOT EXISTS chat_messages (
@@ -712,6 +792,402 @@ export class BotDatabase {
     const stmt = this.db.prepare('DELETE FROM chat_messages WHERE created_at < ?');
     const result = stmt.run(cutoff);
     return Number(result.changes);
+  }
+
+  // --- Gacha collectible cards (Jikan cache, inventory, atomic claims/sales/trades) ---
+
+  upsertGachaCardCache(card: GachaCardCacheRecord): void {
+    const stmt = this.db.prepare(`
+      INSERT INTO gacha_cards_cache (
+        mal_id, name, anime_title, image_url, favorites, rarity, value, cached_at
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(mal_id) DO UPDATE SET
+        name = excluded.name,
+        anime_title = COALESCE(excluded.anime_title, gacha_cards_cache.anime_title),
+        image_url = excluded.image_url,
+        favorites = excluded.favorites,
+        rarity = excluded.rarity,
+        value = excluded.value,
+        cached_at = excluded.cached_at
+    `);
+    stmt.run(
+      card.malId,
+      card.name,
+      card.animeTitle,
+      card.imageUrl,
+      card.favorites,
+      card.rarity,
+      card.value,
+      card.cachedAt,
+    );
+  }
+
+  upsertGachaCardsBatch(cards: GachaCardCacheRecord[]): void {
+    if (cards.length === 0) return;
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      for (const card of cards) {
+        this.upsertGachaCardCache(card);
+      }
+      this.db.exec('COMMIT;');
+    } catch (err) {
+      this.db.exec('ROLLBACK;');
+      throw err;
+    }
+  }
+
+  getGachaCardByMalId(malId: number): GachaCardCacheRecord | null {
+    const row = this.db
+      .prepare(
+        `SELECT mal_id, name, anime_title, image_url, favorites, rarity, value, cached_at
+         FROM gacha_cards_cache WHERE mal_id = ?`,
+      )
+      .get(malId) as
+      | {
+          mal_id: number;
+          name: string;
+          anime_title: string | null;
+          image_url: string;
+          favorites: number;
+          rarity: string;
+          value: number;
+          cached_at: number;
+        }
+      | undefined;
+    if (!row) return null;
+    return {
+      malId: row.mal_id,
+      name: row.name,
+      animeTitle: row.anime_title,
+      imageUrl: row.image_url,
+      favorites: row.favorites,
+      rarity: row.rarity,
+      value: row.value,
+      cachedAt: row.cached_at,
+    };
+  }
+
+  countCachedGachaCards(): number {
+    const row = this.db.prepare('SELECT COUNT(*) AS cnt FROM gacha_cards_cache').get() as
+      | { cnt: number }
+      | undefined;
+    return Number(row?.cnt ?? 0);
+  }
+
+  getRandomCachedGachaCard(): GachaCardCacheRecord | null {
+    const row = this.db
+      .prepare(
+        `SELECT mal_id, name, anime_title, image_url, favorites, rarity, value, cached_at
+         FROM gacha_cards_cache ORDER BY RANDOM() LIMIT 1`,
+      )
+      .get() as
+      | {
+          mal_id: number;
+          name: string;
+          anime_title: string | null;
+          image_url: string;
+          favorites: number;
+          rarity: string;
+          value: number;
+          cached_at: number;
+        }
+      | undefined;
+    if (!row) return null;
+    return {
+      malId: row.mal_id,
+      name: row.name,
+      animeTitle: row.anime_title,
+      imageUrl: row.image_url,
+      favorites: row.favorites,
+      rarity: row.rarity,
+      value: row.value,
+      cachedAt: row.cached_at,
+    };
+  }
+
+  getUserGachaState(userPhone: string, maxRolls = 5): UserGachaStateRecord {
+    const canonical = normalizeCanonicalUserId(userPhone);
+    const row = this.db
+      .prepare(
+        `SELECT user_phone, rolls_left, last_roll_reset, last_claim_at, coins
+         FROM user_gacha_state WHERE user_phone = ?`,
+      )
+      .get(canonical) as
+      | {
+          user_phone: string;
+          rolls_left: number;
+          last_roll_reset: number;
+          last_claim_at: number;
+          coins: number;
+        }
+      | undefined;
+    if (!row) {
+      return {
+        userPhone: canonical,
+        rollsLeft: maxRolls,
+        lastRollReset: 0,
+        lastClaimAt: 0,
+        coins: 0,
+      };
+    }
+    return {
+      userPhone: row.user_phone,
+      rollsLeft: row.rolls_left,
+      lastRollReset: row.last_roll_reset,
+      lastClaimAt: row.last_claim_at,
+      coins: row.coins,
+    };
+  }
+
+  consumeGachaRollAtomically(
+    userPhone: string,
+    maxRolls: number,
+    windowMs: number,
+    now = Date.now(),
+  ): ConsumeRollResult {
+    const canonical = normalizeCanonicalUserId(userPhone);
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      const state = this.getUserGachaState(canonical, maxRolls);
+      let rollsLeft = state.rollsLeft;
+      let lastRollReset = state.lastRollReset;
+
+      if (lastRollReset === 0 || now - lastRollReset >= windowMs) {
+        rollsLeft = maxRolls;
+        lastRollReset = now;
+      }
+
+      const nextResetInMs = Math.max(0, windowMs - (now - lastRollReset));
+      if (rollsLeft <= 0) {
+        this.db.exec('COMMIT;');
+        return { ok: false, rollsLeft: 0, nextResetInMs };
+      }
+
+      rollsLeft -= 1;
+      this.db
+        .prepare(
+          `INSERT INTO user_gacha_state (user_phone, rolls_left, last_roll_reset, last_claim_at, coins)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(user_phone) DO UPDATE SET
+             rolls_left = excluded.rolls_left,
+             last_roll_reset = excluded.last_roll_reset`,
+        )
+        .run(canonical, rollsLeft, lastRollReset, state.lastClaimAt, state.coins);
+
+      this.db.exec('COMMIT;');
+      return { ok: true, rollsLeft, nextResetInMs };
+    } catch (err) {
+      this.db.exec('ROLLBACK;');
+      throw err;
+    }
+  }
+
+  refundGachaRoll(userPhone: string, maxRolls: number): void {
+    const canonical = normalizeCanonicalUserId(userPhone);
+    this.db
+      .prepare(
+        `UPDATE user_gacha_state
+         SET rolls_left = MIN(?, rolls_left + 1)
+         WHERE user_phone = ?`,
+      )
+      .run(maxRolls, canonical);
+  }
+
+  claimGachaCardAtomically(params: {
+    userPhone: string;
+    malId: number;
+    chatId: string;
+    claimCooldownMs: number;
+    maxRolls: number;
+    now: number;
+    canClaimDrop: () => boolean;
+    markDropClaimed: () => void;
+  }): AtomicClaimResult {
+    const canonical = normalizeCanonicalUserId(params.userPhone);
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      if (!params.canClaimDrop()) {
+        this.db.exec('COMMIT;');
+        return { status: 'already_claimed' };
+      }
+
+      const state = this.getUserGachaState(canonical, params.maxRolls);
+      if (state.lastClaimAt > 0 && params.now - state.lastClaimAt < params.claimCooldownMs) {
+        const retryAfterMs = params.claimCooldownMs - (params.now - state.lastClaimAt);
+        this.db.exec('COMMIT;');
+        return { status: 'cooldown', retryAfterMs };
+      }
+
+      const insertResult = this.db
+        .prepare(
+          `INSERT INTO user_cards (user_phone, mal_id, chat_id, obtained_at)
+           VALUES (?, ?, ?, ?)`,
+        )
+        .run(canonical, params.malId, params.chatId, params.now);
+
+      this.db
+        .prepare(
+          `INSERT INTO user_gacha_state (user_phone, rolls_left, last_roll_reset, last_claim_at, coins)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(user_phone) DO UPDATE SET
+             last_claim_at = excluded.last_claim_at`,
+        )
+        .run(canonical, state.rollsLeft, state.lastRollReset, params.now, state.coins);
+
+      params.markDropClaimed();
+      this.db.exec('COMMIT;');
+      return {
+        status: 'claimed',
+        cardId: Number(insertResult.lastInsertRowid),
+        obtainedAt: params.now,
+      };
+    } catch (err) {
+      this.db.exec('ROLLBACK;');
+      throw err;
+    }
+  }
+
+  listUserCards(userPhone: string): UserCardRecord[] {
+    const canonical = normalizeCanonicalUserId(userPhone);
+    const rows = this.db
+      .prepare(
+        `SELECT uc.id, uc.user_phone, uc.mal_id, uc.chat_id, uc.obtained_at,
+                c.name, c.anime_title, c.image_url, c.favorites, c.rarity, c.value
+         FROM user_cards uc
+         INNER JOIN gacha_cards_cache c ON c.mal_id = uc.mal_id
+         WHERE uc.user_phone = ?
+         ORDER BY uc.obtained_at ASC, uc.id ASC`,
+      )
+      .all(canonical) as Array<{
+      id: number;
+      user_phone: string;
+      mal_id: number;
+      chat_id: string;
+      obtained_at: number;
+      name: string;
+      anime_title: string | null;
+      image_url: string;
+      favorites: number;
+      rarity: string;
+      value: number;
+    }>;
+
+    return rows.map((r) => ({
+      id: r.id,
+      userPhone: r.user_phone,
+      malId: r.mal_id,
+      chatId: r.chat_id,
+      obtainedAt: r.obtained_at,
+      name: r.name,
+      animeTitle: r.anime_title,
+      imageUrl: r.image_url,
+      favorites: r.favorites,
+      rarity: r.rarity,
+      value: r.value,
+    }));
+  }
+
+  sellUserCardAtomically(userPhone: string, cardId: number, maxRolls = 5): AtomicSellResult {
+    const canonical = normalizeCanonicalUserId(userPhone);
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      const row = this.db
+        .prepare(
+          `SELECT uc.id, uc.user_phone, uc.mal_id, uc.chat_id, uc.obtained_at,
+                  c.name, c.anime_title, c.image_url, c.favorites, c.rarity, c.value
+           FROM user_cards uc
+           INNER JOIN gacha_cards_cache c ON c.mal_id = uc.mal_id
+           WHERE uc.id = ? AND uc.user_phone = ?`,
+        )
+        .get(cardId, canonical) as
+        | {
+            id: number;
+            user_phone: string;
+            mal_id: number;
+            chat_id: string;
+            obtained_at: number;
+            name: string;
+            anime_title: string | null;
+            image_url: string;
+            favorites: number;
+            rarity: string;
+            value: number;
+          }
+        | undefined;
+
+      if (!row) {
+        this.db.exec('COMMIT;');
+        return { status: 'not_found' };
+      }
+
+      this.db.prepare('DELETE FROM user_cards WHERE id = ? AND user_phone = ?').run(cardId, canonical);
+
+      const state = this.getUserGachaState(canonical, maxRolls);
+      const newCoins = state.coins + row.value;
+      this.db
+        .prepare(
+          `INSERT INTO user_gacha_state (user_phone, rolls_left, last_roll_reset, last_claim_at, coins)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(user_phone) DO UPDATE SET
+             coins = excluded.coins`,
+        )
+        .run(canonical, state.rollsLeft, state.lastRollReset, state.lastClaimAt, newCoins);
+
+      this.db.exec('COMMIT;');
+      return {
+        status: 'sold',
+        newCoins,
+        card: {
+          id: row.id,
+          userPhone: row.user_phone,
+          malId: row.mal_id,
+          chatId: row.chat_id,
+          obtainedAt: row.obtained_at,
+          name: row.name,
+          animeTitle: row.anime_title,
+          imageUrl: row.image_url,
+          favorites: row.favorites,
+          rarity: row.rarity,
+          value: row.value,
+        },
+      };
+    } catch (err) {
+      this.db.exec('ROLLBACK;');
+      throw err;
+    }
+  }
+
+  swapUserCardsAtomically(
+    userPhoneA: string,
+    cardIdA: number,
+    userPhoneB: string,
+    cardIdB: number,
+  ): AtomicTradeResult {
+    const canonicalA = normalizeCanonicalUserId(userPhoneA);
+    const canonicalB = normalizeCanonicalUserId(userPhoneB);
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      const ownA = this.db
+        .prepare('SELECT 1 FROM user_cards WHERE id = ? AND user_phone = ?')
+        .get(cardIdA, canonicalA);
+      const ownB = this.db
+        .prepare('SELECT 1 FROM user_cards WHERE id = ? AND user_phone = ?')
+        .get(cardIdB, canonicalB);
+
+      if (!ownA || !ownB) {
+        this.db.exec('COMMIT;');
+        return { status: 'invalid_ownership' };
+      }
+
+      this.db.prepare('UPDATE user_cards SET user_phone = ? WHERE id = ?').run(canonicalB, cardIdA);
+      this.db.prepare('UPDATE user_cards SET user_phone = ? WHERE id = ?').run(canonicalA, cardIdB);
+      this.db.exec('COMMIT;');
+      return { status: 'traded' };
+    } catch (err) {
+      this.db.exec('ROLLBACK;');
+      throw err;
+    }
   }
 
   close(): void {

@@ -18,6 +18,10 @@ Bot local de WhatsApp con personalidad de **Mei** (*Pokémon Negro 2 / Blanco 2*
 | `.tk <url>` | Descarga videos de **TikTok** (`tiktok.com`, `vm.tiktok.com`, `vt.tiktok.com`) con protección anti-SSRF. |
 | `.x <url>` | Descarga videos de **X / Twitter** (`x.com`, `twitter.com`, `t.co`, `vxtwitter.com`, `fxtwitter.com`). |
 | `.yt <url>` | Descarga videos y Shorts de **YouTube** (`youtube.com`, `youtu.be`, `m.youtube.com`) con bloqueo de livestreams y límite de 35 MB. |
+| `.r` / `.c` | **Minijuego de cartas anime (Jikan v4 / MyAnimeList):** `.r` tira una carta aleatoria (5 tiradas cada 3 h, caché SQLite, imágenes directas desde `cdn.myanimelist.net` en memoria sin disco); `.c` respondiendo a la foto la reclama (1 cada 3 h, 15 s de protección para quien tiró, expira en 2 min, transacción atómica). |
+| `.inv` / `.coleccion` `[rareza]` | Muestra tus cartas numeradas (con filtro opcional: `comun`, `raro`, `epico`, `legendario`, `mitico`) y tu saldo de monedas. |
+| `.card <nº>` / `.vender <nº>` | `.card` muestra la foto y ficha completa de tu carta; `.vender` la vende y suma su valor en monedas. |
+| `.trade @usuario <tu_nº> <su_nº>` / `.aceptar` | Intercambio atómico de cartas entre dos usuarios registrados en un grupo (expira en 60 s). |
 | `.admin` | *(Solo admins)* Panel de administración: chats activos/bloqueados, `.admin quitar`, `.admin permitir`, `.admin ia local\|gemini`, y gestión de admins (`.admin add` / `.admin quitaradmin` **exclusivo del admin principal**). |
 | `.ls` *(o `.admin ls`)* | *(Solo admins)* Muestra la lista numerada de usuarios registrados para borrar su user (`.admin borraruser <nº\|user\|tel>`) o banearlos del bot por **30 minutos** (`.admin ban30 <nº\|user\|tel>`, desbanear con `.admin unbanuser`). |
 | `.iaoff` / `.iaon` | *(Solo administrador)* Detiene o reactiva la IA (Gemini) globalmente en todos los chats y grupos (persistente en SQLite; stickers y descargas siguen activos). |

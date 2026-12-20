@@ -16,6 +16,13 @@ export const CommandName = {
   IaOff: 'iaoff',
   IaOn: 'iaon',
   User: 'user',
+  Roll: 'r',
+  Claim: 'c',
+  Inventory: 'inv',
+  Card: 'card',
+  Sell: 'vender',
+  Trade: 'trade',
+  AcceptTrade: 'aceptar',
 } as const;
 
 export type CommandName = (typeof CommandName)[keyof typeof CommandName];
@@ -50,6 +57,14 @@ const COMMAND_ALIASES: Record<string, CommandName> = {
   iaoff: CommandName.IaOff,
   iaon: CommandName.IaOn,
   user: CommandName.User,
+  r: CommandName.Roll,
+  c: CommandName.Claim,
+  inv: CommandName.Inventory,
+  coleccion: CommandName.Inventory,
+  card: CommandName.Card,
+  vender: CommandName.Sell,
+  trade: CommandName.Trade,
+  aceptar: CommandName.AcceptTrade,
 };
 
 /**

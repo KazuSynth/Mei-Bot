@@ -279,3 +279,26 @@ export async function validatePublicHttpsMediaUrl(
   parsed.hash = '';
   return parsed.toString();
 }
+
+/**
+ * Validates that a URL uses HTTPS on an exact allowlisted hostname and resolves strictly
+ * to public IP addresses (anti-SSRF, e.g. `cdn.myanimelist.net` and `api.jikan.moe`).
+ */
+export async function validateAllowedHostHttpsUrl(
+  rawUrl: string,
+  allowedHosts: ReadonlySet<string>,
+  resolver: DnsResolver = defaultDnsResolver,
+): Promise<string> {
+  const parsed = parseSafeHttpsUrl(rawUrl);
+  const host = parsed.hostname.toLowerCase();
+  if (!allowedHosts.has(host)) {
+    throw new SecurityError(
+      'DISALLOWED_HOST',
+      `Host "${host}" is not in allowed host list`,
+      '⚠️ Dominio bloqueado por seguridad anti-SSRF.',
+    );
+  }
+  await assertPublicDns(host, resolver);
+  parsed.hash = '';
+  return parsed.toString();
+}

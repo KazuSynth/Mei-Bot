@@ -1,0 +1,32 @@
+{
+  "name": "mei-bot",
+  "version": "1.0.0",
+  "description": "Local hardened WhatsApp bot with Mei (Pokémon B2/W2) persona, Gemini chat, WebP stickers, and TikTok/X video downloads for Termux and Arch Linux.",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "start": "node src/index.ts",
+    "start:sandbox": "bash scripts/start-arch-sandbox.sh",
+    "dev": "node --watch src/index.ts",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc -p tsconfig.build.json",
+    "test": "node --test test/**/*.test.ts",
+    "audit:security": "npm audit --omit=dev"
+  },
+  "dependencies": {
+    "@google/genai": "^3.12.0",
+    "@whiskeysockets/baileys": "^7.2.4",
+    "close-with-grace": "^2.2.0",
+    "pino": "^9.6.0",
+    "qrcode-terminal": "^0.12.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.10",
+    "@types/qrcode-terminal": "^0.12.2",
+    "typescript": "^5.8.2"
+  }
+}

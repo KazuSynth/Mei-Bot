@@ -1,0 +1,14 @@
+# Dependencies & build
+node_modules/
+dist/
+
+# Runtime secrets, SQLite DB, WhatsApp auth & temporary files
+runtime/
+.env
+.env.*
+!.env.example
+
+# Logs & OS files
+*.log
+.DS_Store
+Thumbs.db

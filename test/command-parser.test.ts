@@ -1,0 +1,64 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import { CommandName, parseCommand } from '../src/bot/command-parser.ts';
+
+describe('Command Parser', () => {
+  it('parses all supported dot commands and aliases', () => {
+    assert.deepEqual(parseCommand('.s'), { name: CommandName.Sticker, args: '', raw: '.s' });
+    assert.deepEqual(parseCommand('.SA'), { name: CommandName.StickerAudio, args: '', raw: '.SA' });
+    assert.deepEqual(parseCommand('.chat Hola Mei!'), {
+      name: CommandName.Chat,
+      args: 'Hola Mei!',
+      raw: '.chat Hola Mei!',
+    });
+    assert.deepEqual(parseCommand('.newchat'), { name: CommandName.NewChat, args: '', raw: '.newchat' });
+    assert.deepEqual(parseCommand('.endchat'), { name: CommandName.EndChat, args: '', raw: '.endchat' });
+    assert.deepEqual(parseCommand('.tk https://vt.tiktok.com/abc'), {
+      name: CommandName.TikTok,
+      args: 'https://vt.tiktok.com/abc',
+      raw: '.tk https://vt.tiktok.com/abc',
+    });
+    assert.deepEqual(parseCommand('.x https://x.com/a/status/1'), {
+      name: CommandName.Twitter,
+      args: 'https://x.com/a/status/1',
+      raw: '.x https://x.com/a/status/1',
+    });
+    assert.deepEqual(parseCommand('.yt https://youtu.be/jNQXAC9IVRw'), {
+      name: CommandName.YouTube,
+      args: 'https://youtu.be/jNQXAC9IVRw',
+      raw: '.yt https://youtu.be/jNQXAC9IVRw',
+    });
+    assert.deepEqual(parseCommand('.start 123456'), {
+      name: CommandName.Start,
+      args: '123456',
+      raw: '.start 123456',
+    });
+    assert.deepEqual(parseCommand('.stop'), { name: CommandName.Stop, args: '', raw: '.stop' });
+    assert.deepEqual(parseCommand('.menu'), { name: CommandName.Help, args: '', raw: '.menu' });
+    assert.deepEqual(parseCommand('.admin quitar 1'), {
+      name: CommandName.Admin,
+      args: 'quitar 1',
+      raw: '.admin quitar 1',
+    });
+    assert.deepEqual(parseCommand('.iaoff'), { name: CommandName.IaOff, args: '', raw: '.iaoff' });
+    assert.deepEqual(parseCommand('.iaon'), { name: CommandName.IaOn, args: '', raw: '.iaon' });
+    assert.deepEqual(parseCommand('.ls'), { name: CommandName.Ls, args: '', raw: '.ls' });
+    assert.deepEqual(parseCommand('.user Kazu'), {
+      name: CommandName.User,
+      args: 'Kazu',
+      raw: '.user Kazu',
+    });
+  });
+
+  it('ignores normal text, ellipses, numbers, removed aliases, and unknown commands', () => {
+    assert.equal(parseCommand('Hola mundo'), null);
+    assert.equal(parseCommand('...'), null);
+    assert.equal(parseCommand('..s'), null);
+    assert.equal(parseCommand('.5'), null);
+    assert.equal(parseCommand('.nombre Kazu'), null);
+    assert.equal(parseCommand('.soy Kazu'), null);
+    assert.equal(parseCommand('.reg Kazu'), null);
+    assert.equal(parseCommand('.unknowncmd arg'), null);
+    assert.equal(parseCommand(''), null);
+  });
+});

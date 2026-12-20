@@ -1,0 +1,25 @@
+[Unit]
+Description=Mei-Bot WhatsApp Assistant (Hardened Local Service)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/Documentos/Programacion/Mei-Bot
+# Replace with an EnvironmentFile (chmod 600) containing MEI_MASTER_PASSWORD if running headless
+# EnvironmentFile=%h/.config/mei-bot/env
+ExecStart=%h/Documentos/Programacion/Mei-Bot/scripts/start-arch-sandbox.sh
+Restart=on-failure
+RestartSec=10
+
+# Systemd sandboxing (defense-in-depth)
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/Documentos/Programacion/Mei-Bot/runtime
+MemoryMax=512M
+TasksMax=64
+
+[Install]
+WantedBy=default.target

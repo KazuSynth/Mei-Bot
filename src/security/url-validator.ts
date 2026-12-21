@@ -6,6 +6,7 @@ export const VideoPlatform = {
   TikTok: 'tiktok',
   Twitter: 'twitter',
   YouTube: 'youtube',
+  Instagram: 'instagram',
 } as const;
 
 export type VideoPlatform = (typeof VideoPlatform)[keyof typeof VideoPlatform];
@@ -38,6 +39,17 @@ const ALLOWED_HOSTS: Record<VideoPlatform, ReadonlySet<string>> = {
     'music.youtube.com',
     'youtube-nocookie.com',
     'www.youtube-nocookie.com',
+  ]),
+  instagram: new Set([
+    'instagram.com',
+    'www.instagram.com',
+    'm.instagram.com',
+    'ddinstagram.com',
+    'www.ddinstagram.com',
+    'instagramez.com',
+    'www.instagramez.com',
+    'kkinstagram.com',
+    'www.kkinstagram.com',
   ]),
 };
 
@@ -206,7 +218,9 @@ export function validatePlatformUrlSyntax(rawInput: string, platform: VideoPlatf
         ? 'TikTok'
         : platform === VideoPlatform.Twitter
           ? 'X / Twitter'
-          : 'YouTube';
+          : platform === VideoPlatform.YouTube
+            ? 'YouTube'
+            : 'Instagram';
     throw new SecurityError(
       'DISALLOWED_HOST',
       `Host "${host}" is not allowed for ${platform}`,

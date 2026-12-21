@@ -38,7 +38,7 @@ const ScryptHashSchema = z.object({
 });
 
 export const VaultPayloadSchema = z.object({
-  aiProvider: z.enum(['local', 'gemini']).default('local'),
+  aiProvider: z.enum(['local', 'gemini', 'gemini_web']).default('local'),
   localLlmUrl: z.string().trim().min(1).max(256).default('http://127.0.0.1:11434/v1'),
   localLlmModel: z.string().trim().min(1).max(120).default('qwen2.5:1.5b'),
   geminiApiKey: z.string().trim().min(10).max(256).optional(),

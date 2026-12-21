@@ -41,6 +41,16 @@ export const GACHA_CLAIM_COOLDOWN_MS = 30 * 60 * 1000; // 30 minutes
 export const GACHA_DROP_EXPIRY_MS = 2 * 60 * 1000; // 2 minutes
 export const GACHA_ROLLER_PROTECTION_MS = 15 * 1000; // 15 seconds
 export const GACHA_TRADE_EXPIRY_MS = 60 * 1000; // 60 seconds
+export const GACHA_SALE_EXPIRY_MS = 60 * 1000; // 60 seconds
+
+/**
+ * Maximum allowed P2P sale price: strictly below 3x the card's base coin value
+ * (cannot triple the base price).
+ */
+export function getMaxPlayerSalePrice(baseValue: number): number {
+  const safeBase = Number.isFinite(baseValue) && baseValue > 0 ? Math.floor(baseValue) : 1;
+  return Math.max(1, safeBase * 3 - 1);
+}
 
 const JIKAN_BASE_URL = 'https://api.jikan.moe/v4';
 const ANILIST_GRAPHQL_URL = 'https://graphql.anilist.co';
@@ -204,6 +214,16 @@ export interface PendingTradeProposal {
   expiresAt: number;
 }
 
+export interface PendingPlayerSale {
+  chatId: string;
+  sellerPhone: string;
+  buyerPhone: string;
+  card: UserCardRecord;
+  price: number;
+  createdAt: number;
+  expiresAt: number;
+}
+
 export type RollOutcome =
   | {
       status: 'rolled';
@@ -237,6 +257,21 @@ export type AcceptTradeOutcome =
   | { status: 'expired' }
   | { status: 'cards_changed' };
 
+export type ProposeSaleOutcome =
+  | { status: 'proposed'; sale: PendingPlayerSale }
+  | { status: 'self_sale' }
+  | { status: 'card_not_found' }
+  | { status: 'invalid_price'; maxPrice: number }
+  | { status: 'price_too_high'; baseValue: number; maxPrice: number }
+  | { status: 'buyer_insufficient_coins'; buyerCoins: number; price: number };
+
+export type AcceptSaleOutcome =
+  | { status: 'completed'; sale: PendingPlayerSale; buyerNewCoins: number; sellerNewCoins: number }
+  | { status: 'no_pending_sale' }
+  | { status: 'expired' }
+  | { status: 'card_changed' }
+  | { status: 'insufficient_coins'; buyerCoins: number; price: number };
+
 export interface InventoryItem {
   slot: number;
   card: UserCardRecord;
@@ -269,6 +304,7 @@ export class GachaService {
 
   private readonly pendingDrops = new Map<string, PendingDrop>();
   private readonly pendingTrades = new Map<string, PendingTradeProposal>();
+  private readonly pendingSales = new Map<string, PendingPlayerSale>();
 
   // Serialized rate limiter for Jikan API (strictly <= 3 req/s) + circuit breaker
   private jikanQueue: Promise<void> = Promise.resolve();
@@ -537,6 +573,119 @@ export class GachaService {
     }
 
     return { status: 'accepted', trade };
+  }
+
+  hasPendingTrade(chatId: string, userPhone: string): boolean {
+    const canonical = normalizeCanonicalUserId(userPhone);
+    const trade = this.pendingTrades.get(`${chatId}:${canonical}`);
+    return Boolean(trade && this.now() <= trade.expiresAt);
+  }
+
+  hasPendingSale(chatId: string, buyerPhone: string): boolean {
+    const canonical = normalizeCanonicalUserId(buyerPhone);
+    const sale = this.pendingSales.get(`${chatId}:${canonical}`);
+    return Boolean(sale && this.now() <= sale.expiresAt);
+  }
+
+  proposeCardSale(params: {
+    chatId: string;
+    sellerPhone: string;
+    buyerPhone: string;
+    sellerSlot: number;
+    price: number;
+  }): ProposeSaleOutcome {
+    const now = this.now();
+    this.pruneExpiredState(now);
+
+    const seller = normalizeCanonicalUserId(params.sellerPhone);
+    const buyer = normalizeCanonicalUserId(params.buyerPhone);
+
+    if (seller === buyer) {
+      return { status: 'self_sale' };
+    }
+
+    const sellerCards = this.db.listUserCards(seller);
+    const card = sellerCards[params.sellerSlot - 1];
+    if (!card) {
+      return { status: 'card_not_found' };
+    }
+
+    const maxPrice = getMaxPlayerSalePrice(card.value);
+    if (!Number.isInteger(params.price) || params.price < 1) {
+      return { status: 'invalid_price', maxPrice };
+    }
+    if (params.price > maxPrice) {
+      return { status: 'price_too_high', baseValue: card.value, maxPrice };
+    }
+
+    const buyerState = this.db.getUserGachaState(buyer, GACHA_MAX_ROLLS);
+    if (buyerState.coins < params.price) {
+      return {
+        status: 'buyer_insufficient_coins',
+        buyerCoins: buyerState.coins,
+        price: params.price,
+      };
+    }
+
+    const sale: PendingPlayerSale = {
+      chatId: params.chatId,
+      sellerPhone: seller,
+      buyerPhone: buyer,
+      card,
+      price: params.price,
+      createdAt: now,
+      expiresAt: now + GACHA_SALE_EXPIRY_MS,
+    };
+
+    const key = `${params.chatId}:${buyer}`;
+    this.pendingSales.set(key, sale);
+
+    while (this.pendingSales.size > MAX_PENDING_TRADES) {
+      const oldestKey = this.pendingSales.keys().next().value;
+      if (!oldestKey) break;
+      this.pendingSales.delete(oldestKey);
+    }
+
+    return { status: 'proposed', sale };
+  }
+
+  acceptCardSale(params: { chatId: string; buyerPhone: string }): AcceptSaleOutcome {
+    const now = this.now();
+    const buyer = normalizeCanonicalUserId(params.buyerPhone);
+    const key = `${params.chatId}:${buyer}`;
+    const sale = this.pendingSales.get(key);
+
+    if (!sale) {
+      return { status: 'no_pending_sale' };
+    }
+
+    this.pendingSales.delete(key);
+
+    if (now > sale.expiresAt) {
+      return { status: 'expired' };
+    }
+
+    const res = this.db.buyUserCardAtomically(
+      sale.sellerPhone,
+      sale.buyerPhone,
+      sale.card.id,
+      sale.price,
+      GACHA_MAX_ROLLS,
+    );
+
+    if (res.status === 'invalid_ownership') {
+      return { status: 'card_changed' };
+    }
+    if (res.status === 'insufficient_coins') {
+      return { status: 'insufficient_coins', buyerCoins: res.buyerCoins, price: sale.price };
+    }
+
+    return {
+      status: 'completed',
+      sale,
+      buyerNewCoins: res.buyerNewCoins,
+      sellerNewCoins: res.sellerNewCoins,
+    };
   }
 
   /**
@@ -867,6 +1016,11 @@ export class GachaService {
     for (const [key, trade] of this.pendingTrades) {
       if (now > trade.expiresAt) {
         this.pendingTrades.delete(key);
+      }
+    }
+    for (const [key, sale] of this.pendingSales) {
+      if (now > sale.expiresAt) {
+        this.pendingSales.delete(key);
       }
     }
   }

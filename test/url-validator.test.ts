@@ -40,6 +40,20 @@ describe('Anti-SSRF URL Validator & yt-dlp hardening', () => {
       publicDns,
     );
     assert.equal(ytShort, 'https://www.youtube.com/shorts/dQw4w9WgXcQ');
+
+    const igReel = await validatePlatformUrl(
+      'https://www.instagram.com/reel/C8x123AbCdE/',
+      VideoPlatform.Instagram,
+      publicDns,
+    );
+    assert.equal(igReel, 'https://www.instagram.com/reel/C8x123AbCdE/');
+
+    const igMirror = await validatePlatformUrl(
+      'https://ddinstagram.com/p/C8x123AbCdE/',
+      VideoPlatform.Instagram,
+      publicDns,
+    );
+    assert.equal(igMirror, 'https://ddinstagram.com/p/C8x123AbCdE/');
   });
 
   it('blocks non-HTTPS schemes, credentials, ports, raw IPs, spoofed hosts, and CLI flags', async () => {
@@ -50,6 +64,7 @@ describe('Anti-SSRF URL Validator & yt-dlp hardening', () => {
       ['https://x.com:8443/a/status/1', VideoPlatform.Twitter],
       ['https://127.0.0.1/video/1', VideoPlatform.TikTok],
       ['https://tiktok.com.evil.example/video/1', VideoPlatform.TikTok],
+      ['https://instagram.com.evil.example/reel/1', VideoPlatform.Instagram],
       ['https://x.com/user/status/1', VideoPlatform.TikTok], // wrong platform
       ['--exec=id', VideoPlatform.TikTok],
       ['https://x.com/a/status/1\n--exec=whoami', VideoPlatform.Twitter],
@@ -97,6 +112,13 @@ describe('Anti-SSRF URL Validator & yt-dlp hardening', () => {
     );
     const url = 'https://www.tiktok.com/@user/video/12345';
     const args = buildYtDlpArgs('/tmp/session/video.%(ext)s', 35 * 1024 * 1024, url, VideoPlatform.TikTok);
+    const igArgs = buildYtDlpArgs(
+      '/tmp/session/video.%(ext)s',
+      35 * 1024 * 1024,
+      'https://www.instagram.com/reel/ABC123/',
+      VideoPlatform.Instagram,
+    );
+    assert.equal(igArgs.includes('instagram,instagram:story,instagram:user'), true);
     assert.equal(args.includes('--proto'), false);
     assert.equal(args.includes('--max-downloads'), false);
     assert.equal(args.includes('--playlist-items'), true);

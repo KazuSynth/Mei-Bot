@@ -13,7 +13,11 @@ import {
   type LocalChatMessage,
   type LocalLlmAdapter,
 } from './local-llm-adapter.ts';
+import type { GeminiWebAdapter } from './gemini-web-adapter.ts';
 import { MEI_SYSTEM_INSTRUCTION, sanitizeLlmOutput } from './mei-persona.ts';
+
+const GEMINI_WEB_META_PREFIX = 'gweb:';
+const GEMINI_WEB_HISTORY_TURNS = 16;
 
 const MAX_USER_PROMPT_CHARS = 2500;
 const MAX_USERNAME_CHARS = 24;
@@ -96,6 +100,7 @@ export function createGoogleGenAiAdapter(apiKey: string): GeminiClientAdapter {
 export interface GeminiServiceOptions {
   db: BotDatabase;
   client?: GeminiClientAdapter;
+  webClient?: GeminiWebAdapter;
   localClient?: LocalLlmAdapter;
   defaultProvider?: AiProvider;
   model: string;
@@ -107,6 +112,7 @@ export interface GeminiServiceOptions {
 export class GeminiChatService {
   private readonly db: BotDatabase;
   private readonly client?: GeminiClientAdapter;
+  private readonly webClient?: GeminiWebAdapter;
   private readonly localClient?: LocalLlmAdapter;
   private readonly defaultProvider: AiProvider;
   private readonly model: string;
@@ -117,25 +123,40 @@ export class GeminiChatService {
   constructor(options: GeminiServiceOptions) {
     this.db = options.db;
     this.client = options.client;
+    this.webClient = options.webClient;
     this.localClient = options.localClient;
     this.model = options.model;
     this.localModel = options.localModel ?? 'qwen2.5:1.5b';
     this.defaultProvider =
-      options.defaultProvider ?? (options.localClient ? AiProvider.Local : AiProvider.Gemini);
+      options.defaultProvider ??
+      (options.webClient
+        ? AiProvider.GeminiWeb
+        : options.localClient
+          ? AiProvider.Local
+          : AiProvider.Gemini);
     this.logger = options.logger;
     this.now = options.now ?? (() => Date.now());
   }
 
   getActiveProvider(): AiProvider {
     const saved = this.db.getSetting('ai_provider');
+    if (saved === AiProvider.GeminiWeb && this.webClient) {
+      return AiProvider.GeminiWeb;
+    }
     if (saved === AiProvider.Local && this.localClient) {
       return AiProvider.Local;
     }
     if (saved === AiProvider.Gemini && this.client) {
       return AiProvider.Gemini;
     }
+    if (this.defaultProvider === AiProvider.GeminiWeb && this.webClient) {
+      return AiProvider.GeminiWeb;
+    }
     if (this.defaultProvider === AiProvider.Local && this.localClient) {
       return AiProvider.Local;
+    }
+    if (this.webClient) {
+      return AiProvider.GeminiWeb;
     }
     if (this.client) {
       return AiProvider.Gemini;
@@ -144,6 +165,9 @@ export class GeminiChatService {
   }
 
   setActiveProvider(provider: AiProvider): boolean {
+    if (provider === AiProvider.GeminiWeb && !this.webClient) {
+      return false;
+    }
     if (provider === AiProvider.Local && !this.localClient) {
       return false;
     }
@@ -155,7 +179,15 @@ export class GeminiChatService {
   }
 
   getActiveModelName(): string {
-    return this.getActiveProvider() === AiProvider.Local ? this.localModel : this.model;
+    const provider = this.getActiveProvider();
+    if (provider === AiProvider.GeminiWeb) {
+      return 'Gemini Web (Persistente)';
+    }
+    return provider === AiProvider.Local ? this.localModel : this.model;
+  }
+
+  hasGeminiWebConfigured(): boolean {
+    return Boolean(this.webClient);
   }
 
   hasGeminiConfigured(): boolean {
@@ -360,10 +392,76 @@ export class GeminiChatService {
     const formattedInput = senderName ? `${senderName} dice: ${userMessage}` : userMessage;
     const provider = this.getActiveProvider();
 
+    if (provider === AiProvider.GeminiWeb) {
+      return this.sendViaGeminiWeb(chatId, userMessage, formattedInput, senderName);
+    }
     if (provider === AiProvider.Local) {
       return this.sendViaLocalLlm(chatId, userMessage, formattedInput, senderName);
     }
     return this.sendViaGemini(chatId, userMessage, formattedInput, senderName);
+  }
+
+  private parseWebSessionMetadata(lastInteractionId: string | null | undefined): string[] | null {
+    if (!lastInteractionId || !lastInteractionId.startsWith(GEMINI_WEB_META_PREFIX)) {
+      return null;
+    }
+    try {
+      const parsed: unknown = JSON.parse(lastInteractionId.slice(GEMINI_WEB_META_PREFIX.length));
+      if (Array.isArray(parsed) && parsed.every((item) => typeof item === 'string')) {
+        return parsed as string[];
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  private async sendViaGeminiWeb(
+    chatId: string,
+    userMessage: string,
+    formattedInput: string,
+    senderName: string | null,
+  ): Promise<string> {
+    if (!this.webClient) {
+      throw new AppError(
+        'GEMINI_WEB_NOT_CONFIGURED',
+        'Gemini Web bridge adapter not configured',
+        'El puente de Gemini Web no esta configurado.',
+      );
+    }
+
+    const session = this.db.getChatSession(chatId);
+    const existingMeta = this.parseWebSessionMetadata(session?.lastInteractionId);
+    const history = this.db.getRecentMessages(chatId, GEMINI_WEB_HISTORY_TURNS);
+
+    const response = await this.webClient.sendChat({
+      chatId,
+      prompt: formattedInput,
+      systemInstruction: MEI_SYSTEM_INSTRUCTION,
+      history: history.map((m) => ({
+        role: m.role,
+        senderName: m.senderName,
+        content: m.content,
+      })),
+      metadata: existingMeta,
+    });
+
+    const sanitizedReply = sanitizeLlmOutput(response.text);
+    const timestamp = this.now();
+    const persistedInteractionId = response.metadata
+      ? `${GEMINI_WEB_META_PREFIX}${JSON.stringify(response.metadata)}`
+      : session?.lastInteractionId ?? null;
+
+    this.db.appendChatMessage(chatId, 'user', userMessage, timestamp, senderName);
+    this.db.appendChatMessage(chatId, 'model', sanitizedReply, timestamp + 1, 'Mei');
+    this.db.upsertChatSession({
+      chatId,
+      active: true,
+      lastInteractionId: persistedInteractionId,
+      updatedAt: timestamp,
+    });
+
+    return sanitizedReply;
   }
 
   private async sendViaLocalLlm(

@@ -10,9 +10,11 @@ import {
   GACHA_DROP_EXPIRY_MS,
   GACHA_ROLL_WINDOW_MS,
   GACHA_ROLLER_PROTECTION_MS,
+  GACHA_SALE_EXPIRY_MS,
   GACHA_TRADE_EXPIRY_MS,
   GachaRarity,
   GachaService,
+  getMaxPlayerSalePrice,
   parseRarityFilter,
   validateMalImageUrl,
 } from '../src/services/gacha-service.ts';
@@ -637,6 +639,188 @@ describe('Anime Gacha Card Collectible System', () => {
     assert.equal(r2.status, 'rolled');
     assert.equal(jikanAttempts, 1);
     assert.equal(aniListAttempts, 2);
+
+    db.close();
+  });
+
+  it('supports P2P card selling (.vender <nº> @usuario <precio> + .comprar/.aceptar) with strict <3x price cap', async () => {
+    assert.equal(getMaxPlayerSalePrice(50), 149);
+    assert.equal(getMaxPlayerSalePrice(150), 449);
+    assert.equal(getMaxPlayerSalePrice(400), 1199);
+    assert.equal(getMaxPlayerSalePrice(1000), 2999);
+    assert.equal(getMaxPlayerSalePrice(2500), 7499);
+
+    const db = new BotDatabase(':memory:');
+    let now = 1_700_000_000_000;
+    const sentIdCounter = { value: 0 };
+    const groupId = '12036300088@g.us';
+    const sellerPhone = '5491111111111';
+    const sellerJid = `${sellerPhone}@s.whatsapp.net`;
+    const buyerPhone = '5491122222222';
+    const buyerJid = `${buyerPhone}@s.whatsapp.net`;
+
+    db.authorizeChat(groupId, sellerJid);
+    db.registerUniqueUser(sellerPhone, 'Kazu', now);
+    db.registerUniqueUser(buyerPhone, 'Sofia', now);
+
+    db.upsertGachaCardsBatch([
+      {
+        malId: 45627,
+        name: 'Levi',
+        animeTitle: 'Shingeki no Kyojin',
+        imageUrl: 'https://cdn.myanimelist.net/images/characters/2/241413.jpg',
+        favorites: 42_000,
+        rarity: GachaRarity.Legendario,
+        value: 1000,
+        cachedAt: now,
+      },
+      {
+        malId: 417,
+        name: 'Lelouch Lamperouge',
+        animeTitle: 'Code Geass',
+        imageUrl: 'https://cdn.myanimelist.net/images/characters/8/406163.jpg',
+        favorites: 175_000,
+        rarity: GachaRarity.Mitico,
+        value: 2500,
+        cachedAt: now,
+      },
+    ]);
+
+    // Give seller Levi (base 1,000) and give buyer 3,000 coins by selling a card
+    let dropOpen = true;
+    db.claimGachaCardAtomically({
+      userPhone: sellerPhone,
+      malId: 45627,
+      chatId: groupId,
+      claimCooldownMs: 0,
+      maxRolls: 3,
+      now,
+      canClaimDrop: () => dropOpen,
+      markDropClaimed: () => {
+        dropOpen = false;
+      },
+    });
+    let dropOpen2 = true;
+    const buyerSeed = db.claimGachaCardAtomically({
+      userPhone: buyerPhone,
+      malId: 417,
+      chatId: groupId,
+      claimCooldownMs: 0,
+      maxRolls: 3,
+      now,
+      canClaimDrop: () => dropOpen2,
+      markDropClaimed: () => {
+        dropOpen2 = false;
+      },
+    });
+    assert.equal(buyerSeed.status, 'claimed');
+    // Buyer sells Lelouch to system -> buyer now has 2,500 coins
+    db.sellUserCardAtomically(buyerPhone, buyerSeed.cardId, 3);
+    assert.equal(db.getUserGachaState(buyerPhone).coins, 2500);
+
+    const gacha = new GachaService({
+      db,
+      logger: createLogger('fatal'),
+      fetchFn: createFakeJikanFetch(),
+      dnsResolver: PUBLIC_DNS,
+      now: () => now,
+      jikanMinIntervalMs: 0,
+    });
+    const auth = new AuthService({ db, onOtpGenerated: () => {} });
+    const gemini = new GeminiChatService({
+      db,
+      client: { async createInteraction() { return { id: 'x', output_text: 'ok' }; } },
+      model: 'gemini-helium',
+      logger: createLogger('fatal'),
+      now: () => now,
+    });
+    const router = new MessageRouter({
+      auth,
+      gemini,
+      stickers: {} as StickerService,
+      videos: {} as VideoDownloaderService,
+      gacha,
+      logger: createLogger('fatal'),
+      startedAt: now,
+      getBinariesStatus: () => ({
+        ffmpeg: { available: true, version: 'ok' },
+        ffprobe: { available: true, version: 'ok' },
+        ytDlp: { available: true, version: 'ok' },
+      }),
+    });
+
+    // 1) Trying to sell Levi (base 1,000) for 3,000 (3x!) MUST be rejected!
+    const tooExpensive = createMockRouterMessage(
+      {
+        chatId: groupId,
+        senderId: sellerJid,
+        mentionedJids: [buyerJid],
+        text: '.vender 1 @Sofia 3000',
+      },
+      sentIdCounter,
+    );
+    await router.handleMessage(tooExpensive.msg);
+    assert.equal(tooExpensive.replies[0]?.includes('triplicar'), true);
+    assert.equal(tooExpensive.replies[0]?.includes('2,999'), true);
+
+    // 2) Trying to sell for 2,600 when buyer only has 2,500 coins -> rejected!
+    const notEnoughCoins = createMockRouterMessage(
+      {
+        chatId: groupId,
+        senderId: sellerJid,
+        mentionedJids: [buyerJid],
+        text: '.vender 1 @Sofia 2600',
+      },
+      sentIdCounter,
+    );
+    await router.handleMessage(notEnoughCoins.msg);
+    assert.equal(notEnoughCoins.replies[0]?.includes('solo tiene'), true);
+
+    // 3) Valid offer: 2,200 (< 3x and <= buyer coins) -> expires after 60s if unaccepted
+    const offer1 = createMockRouterMessage(
+      {
+        chatId: groupId,
+        senderId: sellerJid,
+        mentionedJids: [buyerJid],
+        text: '.vender 1 @Sofia 2200',
+      },
+      sentIdCounter,
+    );
+    await router.handleMessage(offer1.msg);
+    assert.equal(offer1.replies[0]?.includes('Oferta de venta'), true);
+
+    now += GACHA_SALE_EXPIRY_MS + 1000;
+    const expiredBuy = createMockRouterMessage(
+      { chatId: groupId, senderId: buyerJid, text: '.comprar' },
+      sentIdCounter,
+    );
+    await router.handleMessage(expiredBuy.msg);
+    assert.equal(expiredBuy.replies[0]?.includes('expiró'), true);
+
+    // 4) Re-propose (using alternate order `.vender @Sofia 1 2200`) and accept with `.comprar` -> atomic transfer!
+    const offer2 = createMockRouterMessage(
+      {
+        chatId: groupId,
+        senderId: sellerJid,
+        mentionedJids: [buyerJid],
+        text: '.vender @Sofia 1 2200',
+      },
+      sentIdCounter,
+    );
+    await router.handleMessage(offer2.msg);
+    assert.equal(offer2.replies[0]?.includes('Oferta de venta'), true);
+
+    const buyOk = createMockRouterMessage(
+      { chatId: groupId, senderId: buyerJid, text: '.comprar' },
+      sentIdCounter,
+    );
+    await router.handleMessage(buyOk.msg);
+    assert.equal(buyOk.replies[0]?.includes('Venta completada'), true);
+    assert.equal(db.listUserCards(sellerPhone).length, 0);
+    assert.equal(db.listUserCards(buyerPhone).length, 1);
+    assert.equal(db.listUserCards(buyerPhone)[0]!.malId, 45627);
+    assert.equal(db.getUserGachaState(buyerPhone).coins, 300);
+    assert.equal(db.getUserGachaState(sellerPhone).coins, 2200);
 
     db.close();
   });

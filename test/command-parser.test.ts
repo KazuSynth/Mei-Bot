@@ -28,6 +28,16 @@ describe('Command Parser', () => {
       args: 'https://youtu.be/jNQXAC9IVRw',
       raw: '.yt https://youtu.be/jNQXAC9IVRw',
     });
+    assert.deepEqual(parseCommand('.ig https://www.instagram.com/reel/ABC123/'), {
+      name: CommandName.Instagram,
+      args: 'https://www.instagram.com/reel/ABC123/',
+      raw: '.ig https://www.instagram.com/reel/ABC123/',
+    });
+    assert.deepEqual(parseCommand('.comprar'), {
+      name: CommandName.BuyCard,
+      args: '',
+      raw: '.comprar',
+    });
     assert.deepEqual(parseCommand('.start 123456'), {
       name: CommandName.Start,
       args: '123456',

@@ -14,7 +14,6 @@ import type { GeminiChatService } from '../services/gemini-service.ts';
 import { MEI_MESSAGES } from '../services/mei-persona.ts';
 import type { StickerService } from '../services/sticker-service.ts';
 import type { VideoDownloaderService } from '../services/video-downloader.ts';
-import { AiRequestQueue, QueueCancelledError } from '../utils/ai-queue.ts';
 import { SlidingWindowLimiter } from '../utils/concurrency.ts';
 import { AppError } from '../utils/errors.ts';
 import { CommandName, parseCommand } from './command-parser.ts';
@@ -78,7 +77,6 @@ export interface MessageRouterOptions {
   logger: Logger;
   startedAt: number;
   getBinariesStatus: () => BinaryStatus;
-  aiQueue?: AiRequestQueue;
 }
 
 interface PendingSoundStickerPart {
@@ -131,9 +129,6 @@ export class MessageRouter {
   private readonly commandLimiter = new SlidingWindowLimiter(10, 60_000);
   private readonly heavyLimiter = new SlidingWindowLimiter(4, 60_000);
 
-  // Global single-worker FIFO queue shared across ALL groups & DMs for smooth local AI performance
-  private readonly aiQueue: AiRequestQueue;
-
   // Short-lived in-memory staging for 2-step `.sa` (image/sticker + voice note/audio)
   private readonly pendingSoundParts = new Map<string, PendingSoundStickerPart>();
 
@@ -146,7 +141,6 @@ export class MessageRouter {
     this.logger = options.logger;
     this.startedAt = options.startedAt;
     this.getBinariesStatus = options.getBinariesStatus;
-    this.aiQueue = options.aiQueue ?? new AiRequestQueue();
   }
 
   isChatAuthorized(chatId: string): boolean {
@@ -476,6 +470,15 @@ export class MessageRouter {
 
     if (sub === 'ia' || sub === 'motor') {
       const choice = targetArg.toLowerCase();
+      if (choice === 'web' || choice === 'geminiweb' || choice === 'gemini_web') {
+        const ok = this.gemini.setActiveProvider(AiProvider.GeminiWeb);
+        await msg.replyText(
+          ok
+            ? `🌐 Motor IA cambiado a *Gemini Web* (${this.gemini.getActiveModelName()}).`
+            : '⚠️ El puente local de Gemini Web no está activo.',
+        );
+        return;
+      }
       if (choice === 'local') {
         const ok = this.gemini.setActiveProvider(AiProvider.Local);
         await msg.replyText(
@@ -486,15 +489,24 @@ export class MessageRouter {
         return;
       }
       if (choice === 'gemini') {
-        const ok = this.gemini.setActiveProvider(AiProvider.Gemini);
+        if (this.gemini.setActiveProvider(AiProvider.Gemini)) {
+          await msg.replyText(
+            `☁️ Motor IA cambiado a *Gemini API* (${this.gemini.getActiveModelName()}).`,
+          );
+          return;
+        }
+        if (this.gemini.setActiveProvider(AiProvider.GeminiWeb)) {
+          await msg.replyText(
+            `🌐 Motor IA cambiado a *Gemini Web* (${this.gemini.getActiveModelName()}).`,
+          );
+          return;
+        }
         await msg.replyText(
-          ok
-            ? `☁️ Motor IA cambiado a *Gemini* (${this.gemini.getActiveModelName()}).`
-            : '⚠️ No hay API Key de Gemini configurada en `runtime/data/config.json`.',
+          '⚠️ No hay Gemini Web ni API Key de Gemini configurados.',
         );
         return;
       }
-      await msg.replyText('Usa `.admin ia local` o `.admin ia gemini`.');
+      await msg.replyText('Usa `.admin ia web`, `.admin ia local` o `.admin ia gemini`.');
       return;
     }
 
@@ -748,12 +760,6 @@ export class MessageRouter {
 
   private async handleGlobalAiToggle(msg: IncomingBotMessage, enabled: boolean): Promise<void> {
     this.gemini.setGlobalAiEnabled(enabled);
-    if (!enabled) {
-      const cancelled = this.aiQueue.clearPending();
-      if (cancelled > 0) {
-        this.logger.info({ cancelled }, 'Cleared pending AI queue requests on .iaoff');
-      }
-    }
     this.logger.info({ enabled, admin: msg.senderId }, 'Global AI state toggled by admin');
     await msg.replyText(
       enabled ? MEI_MESSAGES.adminAiOnSuccess() : MEI_MESSAGES.adminAiOffSuccess(),
@@ -867,19 +873,18 @@ export class MessageRouter {
       blockedLines.push(`  *B${i + 1}.* ${formatChatLabel(item.chatId, groupName)}`);
     }
 
-    const queueStats = this.aiQueue.getStats();
+    const activeProvider = this.gemini.getActiveProvider();
     const providerLabel =
-      this.gemini.getActiveProvider() === AiProvider.Local
-        ? `Local (${this.gemini.getActiveModelName()})`
-        : `Gemini (${this.gemini.getActiveModelName()})`;
-    const queueLabel = queueStats.busy
-      ? `1 procesando · ${queueStats.waiting} en fila`
-      : 'Libre';
+      activeProvider === AiProvider.GeminiWeb
+        ? 'Gemini Web (Persistente)'
+        : activeProvider === AiProvider.Local
+          ? `Local (${this.gemini.getActiveModelName()})`
+          : `Gemini (${this.gemini.getActiveModelName()})`;
 
     return [
       '🛡️ *Panel Admin — Mei*',
       `🤖 *IA global:* ${this.gemini.isGlobalAiEnabled() ? 'Activa ✅' : 'Pausada ⏸️ (`.iaon` para reactivar)'}`,
-      `🧠 *Motor:* ${providerLabel} · *Cola:* ${queueLabel}`,
+      `🧠 *Motor:* ${providerLabel}`,
       '',
       '✅ *Chats con permiso activo:*',
       authLines.length > 0 ? authLines.join('\n') : '  _(ninguno activo)_',
@@ -896,7 +901,7 @@ export class MessageRouter {
       '• `.admin borraruser <nº | username | teléfono>` — Borra un user registrado.',
       '• `.admin ban30 <nº | username | teléfono>` — Banea a un usuario del bot por 30 minutos.',
       '• `.iaoff` / `.iaon` — Detiene o reactiva la IA en todos los chats y grupos.',
-      '• `.admin ia local` / `.admin ia gemini` — Cambia entre IA local y Gemini.',
+      '• `.admin ia web` / `.admin ia local` — Cambia entre Gemini Web y la IA local.',
       '• `.admin quitar <nº | teléfono | @mención>` — Quita permisos y bloquea `.start` (si es grupo, Mei se sale sola).',
       '• `.admin permitir <B# | teléfono>` — Devuelve el permiso de usar `.start`.',
       '• `.admin add <teléfono | @mención>` — Da admin a otra persona *(solo admin principal)*.',
@@ -989,6 +994,10 @@ export class MessageRouter {
         await this.handleVideoCommand(msg, args, VideoPlatform.YouTube);
         return;
 
+      case CommandName.Instagram:
+        await this.handleVideoCommand(msg, args, VideoPlatform.Instagram);
+        return;
+
       case CommandName.User: {
         const current = this.gemini.getRegisteredUsername(msg.senderId, msg.senderAltId);
         if (!args.trim()) {
@@ -1041,6 +1050,10 @@ export class MessageRouter {
 
       case CommandName.Sell:
         await this.handleGachaSellCommand(msg, args);
+        return;
+
+      case CommandName.BuyCard:
+        await this.handleGachaBuyCardCommand(msg);
         return;
 
       case CommandName.Trade:
@@ -1290,13 +1303,17 @@ export class MessageRouter {
         ? '.tk'
         : platform === VideoPlatform.Twitter
           ? '.x'
-          : '.yt';
+          : platform === VideoPlatform.YouTube
+            ? '.yt'
+            : '.ig';
     const label =
       platform === VideoPlatform.TikTok
         ? 'TikTok'
         : platform === VideoPlatform.Twitter
           ? 'X / Twitter'
-          : 'YouTube';
+          : platform === VideoPlatform.YouTube
+            ? 'YouTube'
+            : 'Instagram';
 
     const urlToken = extractUrlFromArgs(rawArgs);
     if (!urlToken) {
@@ -1312,7 +1329,9 @@ export class MessageRouter {
           ? 'TikTok'
           : platform === VideoPlatform.Twitter
             ? 'X'
-            : 'YouTube';
+            : platform === VideoPlatform.YouTube
+              ? 'YouTube'
+              : 'Instagram';
       const sizeMb = (video.sizeBytes / (1024 * 1024)).toFixed(1);
       await msg.replyVideo(video.buffer, `✨ ¡Aquí tienes tu video de ${shortLabel}! (${sizeMb} MB)`);
     } finally {
@@ -1321,41 +1340,20 @@ export class MessageRouter {
   }
 
   private async runGeminiTurn(msg: IncomingBotMessage, prompt: string): Promise<void> {
-    const canonicalUserId = normalizeCanonicalUserId(msg.senderId, msg.senderAltId);
-    const username = this.gemini.resolveSpeakerName(
-      msg.senderId,
-      msg.senderPushName,
-      msg.senderAltId,
-    );
+    if (!this.gemini.isGlobalAiEnabled()) {
+      return;
+    }
+    await msg.sendTyping(true);
     try {
-      await this.aiQueue.enqueue({
-        senderKey: `${msg.chatId}:${canonicalUserId}`,
-        onQueued: async (position) => {
-          await msg.replyText(`Aguanta ${username}, ya voy contigo (turno #${position}).`);
-        },
-        run: async () => {
-          if (!this.gemini.isGlobalAiEnabled()) {
-            return;
-          }
-          await msg.sendTyping(true);
-          try {
-            const reply = await this.gemini.sendMessage(msg.chatId, prompt, {
-              userId: msg.senderId,
-              senderAltId: msg.senderAltId,
-              pushName: msg.senderPushName,
-              isGroup: msg.isGroup,
-            });
-            await msg.replyText(reply);
-          } finally {
-            await msg.sendTyping(false);
-          }
-        },
+      const reply = await this.gemini.sendMessage(msg.chatId, prompt, {
+        userId: msg.senderId,
+        senderAltId: msg.senderAltId,
+        pushName: msg.senderPushName,
+        isGroup: msg.isGroup,
       });
-    } catch (err) {
-      if (err instanceof QueueCancelledError) {
-        return;
-      }
-      throw err;
+      await msg.replyText(reply);
+    } finally {
+      await msg.sendTyping(false);
     }
   }
 
@@ -1368,14 +1366,13 @@ export class MessageRouter {
     const chatActive = this.gemini.isActiveSession(chatId);
     const authCount = this.auth.listAuthorizedChats().length;
     const blockedCount = this.auth.listBlockedChats().length;
-    const queueStats = this.aiQueue.getStats();
+    const activeProvider = this.gemini.getActiveProvider();
     const providerLabel =
-      this.gemini.getActiveProvider() === AiProvider.Local
-        ? `Local (${this.gemini.getActiveModelName()})`
-        : `Gemini (${this.gemini.getActiveModelName()})`;
-    const queueLabel = queueStats.busy
-      ? `1 procesando · ${queueStats.waiting} en fila`
-      : 'Libre';
+      activeProvider === AiProvider.GeminiWeb
+        ? 'Gemini Web (Persistente)'
+        : activeProvider === AiProvider.Local
+          ? `Local (${this.gemini.getActiveModelName()})`
+          : `Gemini (${this.gemini.getActiveModelName()})`;
 
     return [
       '⚡ *Estado de Mei*',
@@ -1383,7 +1380,7 @@ export class MessageRouter {
       `• Memoria: ~${memMb} MB`,
       `• Chats activos: ${authCount} | Bloqueados: ${blockedCount}`,
       `• IA global: ${this.gemini.isGlobalAiEnabled() ? 'Activa ✅' : 'Pausada ⏸️'}`,
-      `• Motor IA: ${providerLabel} · Cola: ${queueLabel}`,
+      `• Motor IA: ${providerLabel}`,
       `• Charla continua aquí: ${chatActive ? 'Activa 💬' : 'En pausa 💤'}`,
       `• FFmpeg: ${bins.ffmpeg.available ? '✅' : '❌'} | yt-dlp: ${bins.ytDlp.available ? '✅' : '⚠️'}`,
     ].join('\n');
@@ -1597,24 +1594,159 @@ export class MessageRouter {
     }
 
     const trimmed = rawArgs.trim();
-    if (!/^\d{1,5}$/.test(trimmed)) {
-      await msg.replyText('Indica el número de la carta a vender: `.vender <nº>` (revisa `.inv`).');
+
+    // Mode 1: Fast sell to system — `.vender <nº>`
+    if (/^\d{1,5}$/.test(trimmed)) {
+      const slotNumber = Number.parseInt(trimmed, 10);
+      const canonicalUserId = normalizeCanonicalUserId(msg.senderId, msg.senderAltId);
+      const outcome = this.gacha.sellCard(canonicalUserId, slotNumber);
+
+      if (outcome.status === 'not_found') {
+        await msg.replyText(`No encontré la carta *#${slotNumber}* en tu colección.`);
+        return;
+      }
+
+      const rarity = getRarityInfo(outcome.card.rarity);
+      await msg.replyText(
+        `💰 Vendiste a ${rarity.emoji} *${outcome.card.name}* por *+${outcome.card.value.toLocaleString('en-US')} monedas*.\n🪙 Saldo actual: *${outcome.newCoins.toLocaleString('en-US')} monedas*.`,
+      );
       return;
     }
 
-    const slotNumber = Number.parseInt(trimmed, 10);
-    const canonicalUserId = normalizeCanonicalUserId(msg.senderId, msg.senderAltId);
-    const outcome = this.gacha.sellCard(canonicalUserId, slotNumber);
+    // Mode 2: P2P sale to another player — `.vender <nº> @usuario <precio>` or `.vender @usuario <nº> <precio>`
+    const slotFirst = /^(\d{1,5})\s+(.*?)\s+(\d{1,7})$/.exec(trimmed);
+    const userFirst = !slotFirst ? /^(.*?)\s+(\d{1,5})\s+(\d{1,7})$/.exec(trimmed) : null;
 
-    if (outcome.status === 'not_found') {
-      await msg.replyText(`No encontré la carta *#${slotNumber}* en tu colección.`);
+    if (!slotFirst && !userFirst) {
+      await msg.replyText(
+        [
+          '💰 *Formas de vender una carta:*',
+          '• Al bot (precio base): `.vender <nº>`',
+          '• A otro jugador: `.vender <nº> @usuario <precio>` *(precio libre, pero sin triplicar el valor base de la carta)*',
+        ].join('\n'),
+      );
       return;
     }
 
-    const rarity = getRarityInfo(outcome.card.rarity);
-    await msg.replyText(
-      `💰 Vendiste a ${rarity.emoji} *${outcome.card.name}* por *+${outcome.card.value.toLocaleString('en-US')} monedas*.\n🪙 Saldo actual: *${outcome.newCoins.toLocaleString('en-US')} monedas*.`,
-    );
+    if (!msg.isGroup) {
+      await msg.replyText('💰 Para venderle una carta a otro jugador usa `.vender <nº> @usuario <precio>` dentro de un grupo.');
+      return;
+    }
+
+    const sellerSlot = Number.parseInt((slotFirst ? slotFirst[1] : userFirst![2]) ?? '0', 10);
+    const targetToken = ((slotFirst ? slotFirst[2] : userFirst![1]) ?? '').trim();
+    const price = Number.parseInt((slotFirst ? slotFirst[3] : userFirst![3]) ?? '0', 10);
+
+    const buyerPhone = await this.resolveTradeTargetPhone(msg, targetToken);
+    if (!buyerPhone) {
+      await msg.replyText(
+        'No pude identificar al comprador. Menciónalo con `@usuario` o usa su username registrado.',
+      );
+      return;
+    }
+
+    if (!this.gemini.isUserRegistered(buyerPhone)) {
+      await msg.replyText('Ese jugador todavía no está registrado con `.user`.');
+      return;
+    }
+
+    const sellerPhone = normalizeCanonicalUserId(msg.senderId, msg.senderAltId);
+    const sellerName = this.gemini.getRegisteredUsername(msg.senderId, msg.senderAltId) ?? 'Usuario';
+    const buyerName = this.gemini.getRegisteredUsername(buyerPhone) ?? 'Usuario';
+
+    const outcome = this.gacha.proposeCardSale({
+      chatId: msg.chatId,
+      sellerPhone,
+      buyerPhone,
+      sellerSlot,
+      price,
+    });
+
+    switch (outcome.status) {
+      case 'self_sale':
+        await msg.replyText('No puedes venderte una carta a ti mismo. Usa `.vender <nº>` para venderla al bot.');
+        return;
+      case 'card_not_found':
+        await msg.replyText(`No tienes ninguna carta en la posición *#${sellerSlot}* (\`.inv\`).`);
+        return;
+      case 'invalid_price':
+        await msg.replyText(`El precio debe ser al menos *1 moneda* (máximo *${outcome.maxPrice.toLocaleString('en-US')}*).`);
+        return;
+      case 'price_too_high':
+        await msg.replyText(
+          `⚠️ Ese precio es demasiado alto: no puede triplicar el valor base de la carta (*${outcome.baseValue.toLocaleString('en-US')} 🪙*).\nMáximo permitido: *${outcome.maxPrice.toLocaleString('en-US')} monedas* (< 3x).`,
+        );
+        return;
+      case 'buyer_insufficient_coins':
+        await msg.replyText(
+          `🪙 *${buyerName}* solo tiene *${outcome.buyerCoins.toLocaleString('en-US')} monedas* y necesita *${outcome.price.toLocaleString('en-US')}*.`,
+        );
+        return;
+      case 'proposed': {
+        const rarity = getRarityInfo(outcome.sale.card.rarity);
+        const mentionJid = this.pickNonBotMentionJid(msg);
+        await msg.replyText(
+          [
+            '🏷️ *Oferta de venta de carta*',
+            `• *${sellerName}* vende: ${rarity.emoji} *${outcome.sale.card.name}* (*${rarity.label}* · base ${outcome.sale.card.value.toLocaleString('en-US')} 🪙)`,
+            `• *Precio:* *${outcome.sale.price.toLocaleString('en-US')} monedas*`,
+            `• *Comprador:* *${buyerName}*`,
+            '',
+            `*${buyerName}*, manda \`.comprar\` (o \`.aceptar\`) en los próximos *60 segundos* para comprarla.`,
+          ].join('\n'),
+          mentionJid ? [mentionJid] : undefined,
+        );
+        return;
+      }
+    }
+  }
+
+  private async handleGachaBuyCardCommand(msg: IncomingBotMessage): Promise<void> {
+    if (!this.gacha) {
+      await msg.replyText('El minijuego de cartas no esta activado en esta instancia.');
+      return;
+    }
+
+    if (!msg.isGroup) {
+      await msg.replyText('💰 Las compras entre jugadores se confirman dentro del grupo donde se ofreció la carta.');
+      return;
+    }
+
+    const buyerPhone = normalizeCanonicalUserId(msg.senderId, msg.senderAltId);
+    const outcome = this.gacha.acceptCardSale({
+      chatId: msg.chatId,
+      buyerPhone,
+    });
+
+    switch (outcome.status) {
+      case 'no_pending_sale':
+        await msg.replyText('No tienes ninguna oferta de compra pendiente en este grupo.');
+        return;
+      case 'expired':
+        await msg.replyText('⏱️ La oferta de venta expiró (dura 60 segundos). Pide que vuelvan a usar `.vender`.');
+        return;
+      case 'card_changed':
+        await msg.replyText('⚠️ La compra se canceló porque el vendedor ya no tiene esa carta.');
+        return;
+      case 'insufficient_coins':
+        await msg.replyText(
+          `🪙 No te alcanzan las monedas: tienes *${outcome.buyerCoins.toLocaleString('en-US')}* y necesitas *${outcome.price.toLocaleString('en-US')}*.`,
+        );
+        return;
+      case 'completed': {
+        const sellerName = this.gemini.getRegisteredUsername(outcome.sale.sellerPhone) ?? 'Usuario';
+        const buyerName = this.gemini.getRegisteredUsername(outcome.sale.buyerPhone) ?? 'Usuario';
+        const rarity = getRarityInfo(outcome.sale.card.rarity);
+        await msg.replyText(
+          [
+            '✅ *¡Venta completada!*',
+            `• *${buyerName}* compró ${rarity.emoji} *${outcome.sale.card.name}* a *${sellerName}* por *${outcome.sale.price.toLocaleString('en-US')} monedas*.`,
+            `• Saldo de *${buyerName}*: ${outcome.buyerNewCoins.toLocaleString('en-US')} 🪙 | Saldo de *${sellerName}*: ${outcome.sellerNewCoins.toLocaleString('en-US')} 🪙`,
+          ].join('\n'),
+        );
+        return;
+      }
+    }
   }
 
   private async handleGachaTradeCommand(msg: IncomingBotMessage, rawArgs: string): Promise<void> {
@@ -1706,6 +1838,16 @@ export class MessageRouter {
     }
 
     const acceptorPhone = normalizeCanonicalUserId(msg.senderId, msg.senderAltId);
+
+    // If user has no pending trade but DOES have a pending P2P card purchase, `.aceptar` confirms it too
+    if (
+      !this.gacha.hasPendingTrade(msg.chatId, acceptorPhone) &&
+      this.gacha.hasPendingSale(msg.chatId, acceptorPhone)
+    ) {
+      await this.handleGachaBuyCardCommand(msg);
+      return;
+    }
+
     const outcome = this.gacha.acceptTrade({
       chatId: msg.chatId,
       acceptorPhone,

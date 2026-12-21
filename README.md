@@ -18,9 +18,10 @@ Bot local de WhatsApp con personalidad de **Mei** (*Pokémon Negro 2 / Blanco 2*
 | `.tk <url>` | Descarga videos de **TikTok** (`tiktok.com`, `vm.tiktok.com`, `vt.tiktok.com`) con protección anti-SSRF. |
 | `.x <url>` | Descarga videos de **X / Twitter** (`x.com`, `twitter.com`, `t.co`, `vxtwitter.com`, `fxtwitter.com`). |
 | `.yt <url>` | Descarga videos y Shorts de **YouTube** (`youtube.com`, `youtu.be`, `m.youtube.com`) con bloqueo de livestreams y límite de 35 MB. |
+| `.ig <url>` | Descarga Reels y videos públicos de **Instagram** (`instagram.com`, `ddinstagram.com`, `instagramez.com`) con protección anti-SSRF. |
 | `.r` / `.c` | **Minijuego de cartas anime (Jikan v4 / AniList):** `.r` tira una carta aleatoria (3 tiradas cada 15 min, caché SQLite, imágenes directas en memoria sin disco); `.c` respondiendo a la foto la reclama (1 cada 30 min, 15 s de protección para quien tiró, expira en 2 min, transacción atómica). |
 | `.inv` / `.coleccion` `[rareza]` | Muestra tus cartas numeradas (con filtro opcional: `comun`, `raro`, `epico`, `legendario`, `mitico`) y tu saldo de monedas. |
-| `.card <nº>` / `.vender <nº>` | `.card` muestra la foto y ficha completa de tu carta; `.vender` la vende y suma su valor en monedas. |
+| `.card <nº>` / `.vender` | `.card` muestra la foto y ficha completa; `.vender <nº>` vende al bot al valor base; `.vender <nº> @usuario <precio>` + `.comprar` (o `.aceptar`) vende a otro jugador con precio libre **sin triplicar** el valor base (`< 3x`). |
 | `.trade @usuario <tu_nº> <su_nº>` / `.aceptar` | Intercambio atómico de cartas entre dos usuarios registrados en un grupo (expira en 60 s). |
 | `.admin` | *(Solo admins)* Panel de administración: chats activos/bloqueados, `.admin quitar`, `.admin permitir`, `.admin ia local\|gemini`, y gestión de admins (`.admin add` / `.admin quitaradmin` **exclusivo del admin principal**). |
 | `.ls` *(o `.admin ls`)* | *(Solo admins)* Muestra la lista numerada de usuarios registrados para borrar su user (`.admin borraruser <nº\|user\|tel>`) o banearlos del bot por **30 minutos** (`.admin ban30 <nº\|user\|tel>`, desbanear con `.admin unbanuser`). |
@@ -31,7 +32,24 @@ Bot local de WhatsApp con personalidad de **Mei** (*Pokémon Negro 2 / Blanco 2*
 
 ---
 
-## IA Local (Laptop Arch Linux & Redmi 9T Termux)
+## IA con Gemini Web Persistente (Opción A — Puente Python) y Respaldo Local
+
+Mei-Bot soporta **Gemini Web persistente** mediante un puente local ligero en Python (`scripts/gemini_web_bridge.py` usando `gemini-webapi` + FastAPI/Uvicorn en `127.0.0.1:8085` con `auto_refresh=True`), guardando las sesiones en SQLite para mantener memoria persistente entre reinicios, tanto en **Arch Linux** como en **Termux (Redmi 9T)**:
+
+1. Instala el entorno Python aislado (una sola vez):
+   ```bash
+   bash scripts/setup-gemini-web.sh
+   ```
+2. Guarda las cookies de tu cuenta secundaria en `.env` (`chmod 600`, ignorado por `.gitignore`):
+   ```bash
+   GEMINI_COOKIE_1PSID="g.a000...0076."
+   GEMINI_COOKIE_1PSIDTS="sidts-..."
+   MEI_AI_PROVIDER=gemini_web
+   ```
+3. Inicia normalmente con `./scripts/start-arch-sandbox.sh` (Arch) o `bash scripts/start-termux.sh` (Termux): el script levanta y cierra el puente Python automáticamente junto con el bot.
+   - Desde WhatsApp puedes cambiar de motor cuando quieras con `.admin ia web` o `.admin ia local`.
+
+### IA Local alternativa (Laptop Arch Linux & Redmi 9T Termux)
 
 Mei-Bot usa **IA 100% local por defecto** mediante un modelo ligero cuantizado **Q4_K_M** (`qwen2.5:1.5b`, ~1 GB de disco / ~1.2 GB RAM) y una **cola FIFO global (1 petición a la vez)** compartida entre todos los grupos y chats privados para que ni tu laptop ni tu Redmi 9T (4 GB RAM) se saturen. Si llegan varias peticiones juntas, Mei asigna turno (`#1`, `#2`, …) y responde en estricto orden de llegada.
 

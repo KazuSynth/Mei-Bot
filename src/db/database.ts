@@ -97,6 +97,11 @@ export type AtomicTradeResult =
   | { status: 'traded' }
   | { status: 'invalid_ownership' };
 
+export type AtomicPlayerSaleResult =
+  | { status: 'completed'; buyerNewCoins: number; sellerNewCoins: number }
+  | { status: 'invalid_ownership' }
+  | { status: 'insufficient_coins'; buyerCoins: number };
+
 export type RegisterUniqueUserResult =
   | { status: 'ok'; userId: string; username: string; isNew: boolean }
   | { status: 'taken'; ownerUserId: string };
@@ -1184,6 +1189,75 @@ export class BotDatabase {
       this.db.prepare('UPDATE user_cards SET user_phone = ? WHERE id = ?').run(canonicalA, cardIdB);
       this.db.exec('COMMIT;');
       return { status: 'traded' };
+    } catch (err) {
+      this.db.exec('ROLLBACK;');
+      throw err;
+    }
+  }
+
+  buyUserCardAtomically(
+    sellerPhone: string,
+    buyerPhone: string,
+    cardId: number,
+    price: number,
+    maxRolls = 3,
+  ): AtomicPlayerSaleResult {
+    const canonicalSeller = normalizeCanonicalUserId(sellerPhone);
+    const canonicalBuyer = normalizeCanonicalUserId(buyerPhone);
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      const owned = this.db
+        .prepare('SELECT 1 FROM user_cards WHERE id = ? AND user_phone = ?')
+        .get(cardId, canonicalSeller);
+      if (!owned) {
+        this.db.exec('COMMIT;');
+        return { status: 'invalid_ownership' };
+      }
+
+      const buyerState = this.getUserGachaState(canonicalBuyer, maxRolls);
+      if (buyerState.coins < price) {
+        this.db.exec('COMMIT;');
+        return { status: 'insufficient_coins', buyerCoins: buyerState.coins };
+      }
+
+      const sellerState = this.getUserGachaState(canonicalSeller, maxRolls);
+      const buyerNewCoins = buyerState.coins - price;
+      const sellerNewCoins = sellerState.coins + price;
+
+      this.db
+        .prepare(
+          `INSERT INTO user_gacha_state (user_phone, rolls_left, last_roll_reset, last_claim_at, coins)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(user_phone) DO UPDATE SET coins = excluded.coins`,
+        )
+        .run(
+          canonicalBuyer,
+          buyerState.rollsLeft,
+          buyerState.lastRollReset,
+          buyerState.lastClaimAt,
+          buyerNewCoins,
+        );
+
+      this.db
+        .prepare(
+          `INSERT INTO user_gacha_state (user_phone, rolls_left, last_roll_reset, last_claim_at, coins)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(user_phone) DO UPDATE SET coins = excluded.coins`,
+        )
+        .run(
+          canonicalSeller,
+          sellerState.rollsLeft,
+          sellerState.lastRollReset,
+          sellerState.lastClaimAt,
+          sellerNewCoins,
+        );
+
+      this.db
+        .prepare('UPDATE user_cards SET user_phone = ? WHERE id = ? AND user_phone = ?')
+        .run(canonicalBuyer, cardId, canonicalSeller);
+
+      this.db.exec('COMMIT;');
+      return { status: 'completed', buyerNewCoins, sellerNewCoins };
     } catch (err) {
       this.db.exec('ROLLBACK;');
       throw err;

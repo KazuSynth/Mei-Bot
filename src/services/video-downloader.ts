@@ -77,6 +77,8 @@ export function buildYtDlpArgs(
     args.push('--use-extractors', 'twitter,twitter:card');
   } else if (platform === VideoPlatform.YouTube) {
     args.push('--use-extractors', 'youtube,youtube:shorts', '--js-runtimes', 'node');
+  } else if (platform === VideoPlatform.Instagram) {
+    args.push('--use-extractors', 'instagram,instagram:story,instagram:user');
   }
 
   const formatSelector =
@@ -178,6 +180,21 @@ export class VideoDownloaderService {
               'yt-dlp failed for X/Twitter; trying FxTwitter API fallback',
             );
             downloadedPath = await this.downloadViaFxTwitter(validatedUrl, session);
+          }
+        } else if (platform === VideoPlatform.Instagram) {
+          // Instagram: normalize mirror domains to www.instagram.com, try yt-dlp first, then public embed fallback
+          const canonicalIgUrl = this.normalizeInstagramUrl(validatedUrl);
+          try {
+            downloadedPath = await this.downloadViaYtDlp(canonicalIgUrl, platform, session);
+          } catch (ytErr) {
+            if (ytErr instanceof ValidationError || ytErr instanceof SecurityError) {
+              throw ytErr;
+            }
+            this.logger.warn(
+              { err: ytErr instanceof Error ? ytErr.message : 'unknown' },
+              'yt-dlp failed for Instagram; trying public embed fallback',
+            );
+            downloadedPath = await this.downloadViaInstagramEmbed(canonicalIgUrl, session);
           }
         } else {
           // YouTube: hardened yt-dlp with Node JS runtime & anti-livestream filter
@@ -325,6 +342,80 @@ export class VideoDownloaderService {
     }
 
     return this.downloadSafeStreamToFile(mediaUrl, session.filePath('mp4'));
+  }
+
+  private normalizeInstagramUrl(validatedUrl: string): string {
+    const parsed = new URL(validatedUrl);
+    const host = parsed.hostname.toLowerCase();
+    if (
+      host === 'ddinstagram.com' ||
+      host === 'www.ddinstagram.com' ||
+      host === 'instagramez.com' ||
+      host === 'www.instagramez.com' ||
+      host === 'kkinstagram.com' ||
+      host === 'www.kkinstagram.com' ||
+      host === 'm.instagram.com'
+    ) {
+      parsed.hostname = 'www.instagram.com';
+    }
+    return parsed.toString();
+  }
+
+  private async downloadViaInstagramEmbed(
+    canonicalIgUrl: string,
+    session: SandboxSession,
+  ): Promise<string> {
+    const parsed = new URL(canonicalIgUrl);
+    const match = /^\/(reel|reels|p|tv)\/([A-Za-z0-9_-]+)/.exec(parsed.pathname);
+    if (!match) {
+      throw new ExternalToolError(
+        'instagram',
+        'Unsupported Instagram path for embed fallback',
+        '⚠️ No pude descargar ese enlace de Instagram. Asegúrate de enviar un link público de Reel o video.',
+      );
+    }
+
+    const kind = match[1] === 'reels' ? 'reel' : match[1]!;
+    const shortcode = match[2]!;
+    const embedUrl = `https://www.instagram.com/${kind}/${encodeURIComponent(shortcode)}/embed/captioned/`;
+
+    const res = await fetch(embedUrl, {
+      redirect: 'error',
+      headers: {
+        'user-agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        accept: 'text/html,application/xhtml+xml',
+      },
+      signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
+    });
+
+    if (!res.ok) {
+      throw new ExternalToolError(
+        'instagram',
+        `Instagram embed HTTP ${res.status}`,
+        '⚠️ No pude descargar ese video de Instagram (puede ser privado, restringido o requerir inicio de sesión).',
+      );
+    }
+
+    const html = await res.text();
+    const videoUrlMatch =
+      /"video_url":"(https:\\\/\\\/[^"]+)"/.exec(html) ??
+      /video_url&quot;:&quot;(https:\/\/[^&]+)&quot;/.exec(html);
+
+    if (!videoUrlMatch?.[1]) {
+      throw new ExternalToolError(
+        'instagram',
+        'No video_url found in Instagram embed',
+        '⚠️ No encontré un video público descargable en ese enlace de Instagram (si es foto o cuenta privada no se puede descargar).',
+      );
+    }
+
+    const rawMediaUrl = videoUrlMatch[1]
+      .replace(/\\\//g, '/')
+      .replace(/\\u0026/g, '&')
+      .replace(/&amp;/g, '&');
+
+    return this.downloadSafeStreamToFile(rawMediaUrl, session.filePath('mp4'));
   }
 
   /**

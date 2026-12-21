@@ -6,6 +6,11 @@ import { BotDatabase } from '../src/db/database.ts';
 import { AuthService } from '../src/security/auth-service.ts';
 import { GeminiChatService } from '../src/services/gemini-service.ts';
 import {
+  createGeminiWebBridgeAdapter,
+  type GeminiWebAdapter,
+  type GeminiWebChatRequest,
+} from '../src/services/gemini-web-adapter.ts';
+import {
   chooseLocalMaxTokens,
   deriveOllamaOrigin,
   validateLocalLlmBaseUrl,
@@ -83,7 +88,7 @@ describe('Local LLM Adapter & Global FIFO AI Queue (Groups + DMs)', () => {
     assert.equal(chooseLocalMaxTokens('explícame paso a paso qué es un árbol B'), 320);
   });
 
-  it('executes concurrent group and DM requests strictly 1-by-1 in FIFO arrival order with queue notices', async () => {
+  it('dispatches concurrent group and DM AI requests directly without queuing or turn notices', async () => {
     const db = new BotDatabase(':memory:');
     const groupId = '1203630001@g.us';
     const dm1 = '5491111111111@s.whatsapp.net';
@@ -94,17 +99,15 @@ describe('Local LLM Adapter & Global FIFO AI Queue (Groups + DMs)', () => {
     db.registerUniqueUser(dm1, 'Kazu');
     db.registerUniqueUser(dm2, 'Sofía');
 
-    const executionOrder: string[] = [];
-    const seenMessages: LocalChatMessage[][] = [];
-    const gates = [deferred<string>(), deferred<string>(), deferred<string>()];
+    const startedInputs: string[] = [];
+    const gates = [deferred<string>(), deferred<string>()];
     let callIdx = 0;
 
     const fakeLocal: LocalLlmAdapter = {
       async completeChat(params) {
         const idx = callIdx++;
-        seenMessages.push(params.messages);
         const lastUser = params.messages[params.messages.length - 1]?.content ?? '';
-        executionOrder.push(lastUser);
+        startedInputs.push(lastUser);
         return gates[idx]!.promise;
       },
       async checkHealth() {
@@ -125,7 +128,6 @@ describe('Local LLM Adapter & Global FIFO AI Queue (Groups + DMs)', () => {
       localModel: 'qwen2.5:1.5b',
       logger: createLogger('fatal'),
     });
-    const queue = new AiRequestQueue();
 
     const router = new MessageRouter({
       auth,
@@ -139,10 +141,8 @@ describe('Local LLM Adapter & Global FIFO AI Queue (Groups + DMs)', () => {
         ffprobe: { available: true, version: 'ok' },
         ytDlp: { available: true, version: 'ok' },
       }),
-      aiQueue: queue,
     });
 
-    // Fire 3 requests concurrently: 1) Group mention, 2) Private DM #1, 3) Group reply from another user
     const req1 = makeMsg({
       chatId: groupId,
       senderId: dm1,
@@ -158,55 +158,26 @@ describe('Local LLM Adapter & Global FIFO AI Queue (Groups + DMs)', () => {
       isGroup: false,
       text: '.chat segunda pregunta',
     });
-    const req3 = makeMsg({
-      chatId: groupId,
-      senderId: dm2,
-      senderPushName: 'Sofía',
-      isGroup: true,
-      isReplyToBot: true,
-      text: 'tercera pregunta',
-    });
 
     const p1 = router.handleMessage(req1.msg);
-    await new Promise((r) => setImmediate(r));
     const p2 = router.handleMessage(req2.msg);
     await new Promise((r) => setImmediate(r));
-    const p3 = router.handleMessage(req3.msg);
-    await new Promise((r) => setImmediate(r));
 
-    // Only request 1 is running right now; requests 2 and 3 got FIFO queue positions #1 and #2 by name!
-    assert.deepEqual(executionOrder, ['Kazu dice: primera pregunta']);
-    assert.equal(req1.replies.length, 0);
-    assert.equal(req2.replies[0], 'Aguanta Sofía, ya voy contigo (turno #1).');
-    assert.equal(req3.replies[0], 'Aguanta Sofía, ya voy contigo (turno #2).');
-    assert.deepEqual(queue.getStats(), { busy: true, waiting: 2 });
-
-    // Resolve request 1 -> request 2 starts next (NOT request 3!)
-    gates[0]!.resolve('Respuesta 1');
-    await p1;
-    await new Promise((r) => setImmediate(r));
-    assert.equal(req1.replies[0], 'Respuesta 1');
-    assert.deepEqual(executionOrder, ['Kazu dice: primera pregunta', 'Sofía dice: segunda pregunta']);
-
-    // Resolve request 2 -> request 3 starts next AND inherits Kazu's group turn in its local context!
-    gates[1]!.resolve('Respuesta 2');
-    await p2;
-    await new Promise((r) => setImmediate(r));
-    assert.equal(req2.replies[1], 'Respuesta 2');
-    assert.deepEqual(executionOrder, [
+    // Both requests start immediately in parallel with ZERO queue/turno notices
+    assert.deepEqual(startedInputs, [
       'Kazu dice: primera pregunta',
       'Sofía dice: segunda pregunta',
-      'Sofía dice: tercera pregunta',
     ]);
+    assert.equal(req1.replies.length, 0);
+    assert.equal(req2.replies.length, 0);
 
-    // Verify request 3's prompt context includes Kazu's earlier message in the same group
-    const req3Context = seenMessages[2] ?? [];
-    assert.equal(req3Context.some((m) => m.content.includes('Kazu dice: primera pregunta')), true);
+    gates[1]!.resolve('Respuesta 2');
+    await p2;
+    assert.equal(req2.replies[0], 'Respuesta 2');
 
-    gates[2]!.resolve('Respuesta 3');
-    await p3;
-    assert.equal(req3.replies[1], 'Respuesta 3');
-    assert.deepEqual(queue.getStats(), { busy: false, waiting: 0 });
+    gates[0]!.resolve('Respuesta 1');
+    await p1;
+    assert.equal(req1.replies[0], 'Respuesta 1');
 
     db.close();
   });
@@ -229,5 +200,78 @@ describe('Local LLM Adapter & Global FIFO AI Queue (Groups + DMs)', () => {
 
     firstGate.resolve('done');
     assert.equal(await p1, 'done');
+  });
+
+  it('persists Gemini Web session metadata across turns, respects loopback-only URL, and resets on .newchat', async () => {
+    assert.throws(() => createGeminiWebBridgeAdapter('https://evil.example.com'));
+    assert.throws(() => createGeminiWebBridgeAdapter('http://192.168.1.10:8085'));
+
+    const db = new BotDatabase(':memory:');
+    const seenRequests: GeminiWebChatRequest[] = [];
+    let turn = 0;
+
+    const fakeWeb: GeminiWebAdapter = {
+      async sendChat(req) {
+        seenRequests.push(req);
+        turn += 1;
+        return {
+          text: `Mei dice: Que onda, turno ${turn} ✨`,
+          metadata: ['cid_1', `rid_${turn}`, `rcid_${turn}`],
+        };
+      },
+      async checkHealth() {
+        return { reachable: true, ready: true };
+      },
+    };
+
+    const service = new GeminiChatService({
+      db,
+      webClient: fakeWeb,
+      defaultProvider: AiProvider.GeminiWeb,
+      model: 'gemini-helium',
+      logger: createLogger('fatal'),
+    });
+
+    const groupId = '12036300077@g.us';
+    db.registerUniqueUser('5491111111111', 'Kazu');
+    db.registerUniqueUser('5491122222222', 'Sofia');
+
+    assert.equal(service.getActiveProvider(), AiProvider.GeminiWeb);
+
+    // Ambient group message recorded before first turn
+    service.recordAmbientMessage(groupId, 'ando jugando pokemon', {
+      userId: '5491111111111',
+      isGroup: true,
+    });
+
+    // Turn 1 -> no metadata yet, receives ambient history, strips emojis & "Mei dice:" prefix
+    const r1 = await service.sendMessage(groupId, 'que onda mei', {
+      userId: '5491111111111',
+      isGroup: true,
+    });
+    assert.equal(r1, 'Que onda, turno 1');
+    assert.equal(seenRequests[0]?.metadata, null);
+    assert.equal(seenRequests[0]?.prompt, 'Kazu dice: que onda mei');
+    assert.equal(seenRequests[0]?.history.some((h) => h.senderName === 'Kazu' && h.content.includes('pokemon')), true);
+
+    // Turn 2 (different user in same group) -> restores persisted metadata from SQLite!
+    const r2 = await service.sendMessage(groupId, 'y yo que opino', {
+      userId: '5491122222222',
+      isGroup: true,
+    });
+    assert.equal(r2, 'Que onda, turno 2');
+    assert.deepEqual(seenRequests[1]?.metadata, ['cid_1', 'rid_1', 'rcid_1']);
+    assert.equal(seenRequests[1]?.prompt, 'Sofia dice: y yo que opino');
+
+    // .newchat clears persisted metadata & history
+    service.startNewChat(groupId);
+    const r3 = await service.sendMessage(groupId, 'tema nuevo', {
+      userId: '5491111111111',
+    });
+    assert.equal(r3, 'Que onda, turno 3');
+    assert.equal(seenRequests[2]?.metadata, null);
+    assert.equal(seenRequests[2]?.history.length, 0);
+
+    db.close();
   });
 });

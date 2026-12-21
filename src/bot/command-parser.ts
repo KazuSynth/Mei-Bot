@@ -11,6 +11,7 @@ export const CommandName = {
   TikTok: 'tk',
   Twitter: 'x',
   YouTube: 'yt',
+  Instagram: 'ig',
   Admin: 'admin',
   Ls: 'ls',
   IaOff: 'iaoff',
@@ -21,6 +22,7 @@ export const CommandName = {
   Inventory: 'inv',
   Card: 'card',
   Sell: 'vender',
+  BuyCard: 'comprar',
   Trade: 'trade',
   AcceptTrade: 'aceptar',
 } as const;
@@ -52,6 +54,9 @@ const COMMAND_ALIASES: Record<string, CommandName> = {
   twitter: CommandName.Twitter,
   yt: CommandName.YouTube,
   youtube: CommandName.YouTube,
+  ig: CommandName.Instagram,
+  insta: CommandName.Instagram,
+  instagram: CommandName.Instagram,
   admin: CommandName.Admin,
   ls: CommandName.Ls,
   iaoff: CommandName.IaOff,
@@ -63,6 +68,7 @@ const COMMAND_ALIASES: Record<string, CommandName> = {
   coleccion: CommandName.Inventory,
   card: CommandName.Card,
   vender: CommandName.Sell,
+  comprar: CommandName.BuyCard,
   trade: CommandName.Trade,
   aceptar: CommandName.AcceptTrade,
 };

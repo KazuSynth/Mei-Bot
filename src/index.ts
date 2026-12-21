@@ -17,6 +17,7 @@ import {
 } from './security/vault.ts';
 import { GachaService } from './services/gacha-service.ts';
 import { createGoogleGenAiAdapter, GeminiChatService } from './services/gemini-service.ts';
+import { createGeminiWebBridgeAdapter } from './services/gemini-web-adapter.ts';
 import { createOpenAiCompatibleLocalAdapter } from './services/local-llm-adapter.ts';
 import { StickerService } from './services/sticker-service.ts';
 import { VideoDownloaderService } from './services/video-downloader.ts';
@@ -136,14 +137,24 @@ async function main(): Promise<void> {
   const localUrl = process.env.MEI_LOCAL_LLM_URL || savedConfig.localLlmUrl || config.localLlmUrl;
   const localModel =
     process.env.MEI_LOCAL_LLM_MODEL || savedConfig.localLlmModel || config.localLlmModel;
-  const defaultProvider =
-    (process.env.MEI_AI_PROVIDER as AiProvider | undefined) ?? savedConfig.aiProvider ?? config.aiProvider;
+
+  const webAdapter = createGeminiWebBridgeAdapter(config.geminiWebUrl, config.geminiWebToken);
+  const webHealth = await webAdapter.checkHealth();
+  if (webHealth.reachable && webHealth.ready) {
+    console.log(`🌐 Gemini Web (Puente Python) conectado y listo en ${config.geminiWebUrl}`);
+  } else if (webHealth.reachable) {
+    console.warn(`⚠️ Puente Gemini Web en ${config.geminiWebUrl} responde pero no está listo: ${webHealth.error ?? 'error de sesión'}`);
+  }
+
+  const defaultProvider: AiProvider =
+    (process.env.MEI_AI_PROVIDER as AiProvider | undefined) ??
+    (webHealth.reachable && webHealth.ready ? AiProvider.GeminiWeb : savedConfig.aiProvider ?? config.aiProvider);
 
   const localAdapter = createOpenAiCompatibleLocalAdapter(localUrl);
   const localHealth = await localAdapter.checkHealth();
   if (localHealth.reachable) {
     console.log(`🧠 IA Local conectada en ${localUrl} (modelo: ${localModel})`);
-  } else {
+  } else if (!(webHealth.reachable && webHealth.ready)) {
     console.warn(`⚠️ IA Local no detectada en ${localUrl}.`);
     console.warn(
       config.isTermux
@@ -183,12 +194,21 @@ async function main(): Promise<void> {
   const geminiService = new GeminiChatService({
     db,
     client: savedConfig.geminiApiKey ? createGoogleGenAiAdapter(savedConfig.geminiApiKey) : undefined,
+    webClient: webHealth.reachable ? webAdapter : undefined,
     localClient: localAdapter,
     defaultProvider,
     model: savedConfig.geminiModel || config.geminiModel,
     localModel,
     logger,
   });
+
+  if (
+    webHealth.reachable &&
+    webHealth.ready &&
+    process.env.MEI_AI_PROVIDER === AiProvider.GeminiWeb
+  ) {
+    geminiService.setActiveProvider(AiProvider.GeminiWeb);
+  }
 
   if (localHealth.reachable && geminiService.getActiveProvider() === AiProvider.Local) {
     console.log(`🔥 Precargando ${localModel} en RAM (keep_alive 60m) para respuestas rápidas...`);

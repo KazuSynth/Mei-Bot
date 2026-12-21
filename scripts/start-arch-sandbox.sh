@@ -20,33 +20,32 @@ cleanup_bridge() {
 }
 trap cleanup_bridge EXIT INT TERM
 
-# Auto-start local Python Gemini Web bridge when .env has cookies and venv is installed
-GEMINI_WEB_VENV_PY="${PROJECT_DIR}/runtime/venv-gemini/bin/python3"
+# Auto-start zero-dependency Python Gemini Web bridge when .env has cookies
+GEMINI_WEB_PY="$(command -v python3 || true)"
 GEMINI_WEB_PORT="${MEI_GEMINI_WEB_PORT:-8085}"
 if [[ -f "${PROJECT_DIR}/.env" ]] && grep -qE '^GEMINI_COOKIE_1PSID=' "${PROJECT_DIR}/.env"; then
-  if [[ -x "${GEMINI_WEB_VENV_PY}" ]]; then
+  if [[ -n "${GEMINI_WEB_PY}" ]]; then
     export MEI_GEMINI_WEB_PORT="${GEMINI_WEB_PORT}"
     export MEI_GEMINI_WEB_URL="http://127.0.0.1:${GEMINI_WEB_PORT}"
-    export MEI_GEMINI_WEB_TOKEN="$("${GEMINI_WEB_VENV_PY}" -c 'import secrets; print(secrets.token_hex(16))')"
+    export MEI_GEMINI_WEB_TOKEN="$("${GEMINI_WEB_PY}" -c 'import secrets; print(secrets.token_hex(16))')"
     export MEI_AI_PROVIDER="${MEI_AI_PROVIDER:-gemini_web}"
 
     echo "🐍 Iniciando puente local Gemini Web en ${MEI_GEMINI_WEB_URL}..."
-    "${GEMINI_WEB_VENV_PY}" "${PROJECT_DIR}/scripts/gemini_web_bridge.py" &
+    "${GEMINI_WEB_PY}" "${PROJECT_DIR}/scripts/gemini_web_bridge.py" &
     BRIDGE_PID=$!
 
-    for _ in $(seq 1 30); do
+    for _ in $(seq 1 40); do
       if ! kill -0 "${BRIDGE_PID}" 2>/dev/null; then
         echo "⚠️ El puente Gemini Web se cerró inesperadamente." >&2
         break
       fi
-      if "${GEMINI_WEB_VENV_PY}" -c "import urllib.request, os; req=urllib.request.Request('${MEI_GEMINI_WEB_URL}/health', headers={'X-Mei-Bridge-Token': os.environ['MEI_GEMINI_WEB_TOKEN']}); urllib.request.urlopen(req, timeout=1)" 2>/dev/null; then
+      if "${GEMINI_WEB_PY}" -c "import urllib.request, os; req=urllib.request.Request('${MEI_GEMINI_WEB_URL}/health', headers={'X-Mei-Bridge-Token': os.environ['MEI_GEMINI_WEB_TOKEN']}); urllib.request.urlopen(req, timeout=1)" 2>/dev/null; then
         break
       fi
       sleep 0.5
     done
   else
-    echo "⚠️ Detectado .env con cookies de Gemini Web, pero falta el entorno Python." >&2
-    echo "   Instálalo una vez con: bash scripts/setup-gemini-web.sh" >&2
+    echo "⚠️ Detectado .env con cookies de Gemini Web, pero falta python3 (sudo pacman -S python)." >&2
   fi
 fi
 

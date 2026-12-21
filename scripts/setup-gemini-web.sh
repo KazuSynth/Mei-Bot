@@ -1,17 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Installs the isolated Python virtual environment for Mei-Bot's Gemini Web Bridge
-# Works on both Arch Linux and Termux (F-Droid).
-
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PROJECT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
-VENV_DIR="${PROJECT_DIR}/runtime/venv-gemini"
+# Ensures Python 3 is installed for Mei-Bot's zero-dependency Gemini Web Bridge.
+# Works natively on Termux (ARM64 Android) and Arch Linux without compiling Rust/C packages!
 
 if [[ -n "${TERMUX_VERSION:-}" || "${PREFIX:-}" == *"com.termux"* ]]; then
-  echo "📱 Termux detectado: instalando dependencias Python para el puente Gemini Web..."
-  pkg update -y
-  pkg install -y python python-pip rust binutils libffi openssl
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo "📱 Termux detectado: instalando python..."
+    pkg update -y
+    pkg install -y python
+  fi
 fi
 
 if ! command -v python3 >/dev/null 2>&1; then
@@ -19,14 +17,6 @@ if ! command -v python3 >/dev/null 2>&1; then
   exit 1
 fi
 
-mkdir -p "${PROJECT_DIR}/runtime"
-chmod 700 "${PROJECT_DIR}/runtime"
-
-echo "🐍 Creando entorno virtual en ${VENV_DIR}..."
-python3 -m venv "${VENV_DIR}"
-
-echo "📦 Instalando gemini-webapi, fastapi y uvicorn..."
-"${VENV_DIR}/bin/pip" install --no-cache-dir --upgrade gemini-webapi fastapi uvicorn
-
-echo "✅ Puente Gemini Web instalado correctamente."
-echo "   Guarda GEMINI_COOKIE_1PSID y GEMINI_COOKIE_1PSIDTS en .env (chmod 600) e inicia Mei-Bot normalmente."
+echo "✅ Python 3 detectado: $(python3 --version)"
+echo "✅ El puente Gemini Web usa 100% la biblioteca estándar de Python (no requiere pip, Rust ni compilar nada)."
+echo "   Solo guarda GEMINI_COOKIE_1PSID y GEMINI_COOKIE_1PSIDTS en .env (chmod 600) e inicia Mei-Bot normalmente."

@@ -191,10 +191,12 @@ async function main(): Promise<void> {
     },
   });
 
+  const webConfigured = webHealth.reachable || process.env.MEI_AI_PROVIDER === AiProvider.GeminiWeb;
+
   const geminiService = new GeminiChatService({
     db,
     client: savedConfig.geminiApiKey ? createGoogleGenAiAdapter(savedConfig.geminiApiKey) : undefined,
-    webClient: webHealth.reachable ? webAdapter : undefined,
+    webClient: webConfigured ? webAdapter : undefined,
     localClient: localAdapter,
     defaultProvider,
     model: savedConfig.geminiModel || config.geminiModel,
@@ -203,8 +205,7 @@ async function main(): Promise<void> {
   });
 
   if (
-    webHealth.reachable &&
-    webHealth.ready &&
+    webConfigured &&
     process.env.MEI_AI_PROVIDER === AiProvider.GeminiWeb
   ) {
     geminiService.setActiveProvider(AiProvider.GeminiWeb);

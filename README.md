@@ -34,12 +34,9 @@ Bot local de WhatsApp con personalidad de **Mei** (*Pokémon Negro 2 / Blanco 2*
 
 ## IA con Gemini Web Persistente (Opción A — Puente Python) y Respaldo Local
 
-Mei-Bot soporta **Gemini Web persistente** mediante un puente local ligero en Python (`scripts/gemini_web_bridge.py` usando `gemini-webapi` + FastAPI/Uvicorn en `127.0.0.1:8085` con `auto_refresh=True`), guardando las sesiones en SQLite para mantener memoria persistente entre reinicios, tanto en **Arch Linux** como en **Termux (Redmi 9T)**:
+Mei-Bot soporta **Gemini Web persistente** mediante un puente local ligero en Python puro (`scripts/gemini_web_bridge.py` en `127.0.0.1:8085`, **100% biblioteca estándar de Python 3 — cero `pip`, cero Rust/C**, ~15 MB de RAM), guardando las sesiones en SQLite para mantener memoria persistente entre reinicios, tanto en **Arch Linux** como en **Termux (Redmi 9T)**:
 
-1. Instala el entorno Python aislado (una sola vez):
-   ```bash
-   bash scripts/setup-gemini-web.sh
-   ```
+1. Asegúrate de tener `python3` instalado (en Termux basta `pkg install -y python`, o corre `bash scripts/setup-gemini-web.sh`).
 2. Guarda las cookies de tu cuenta secundaria en `.env` (`chmod 600`, ignorado por `.gitignore`):
    ```bash
    GEMINI_COOKIE_1PSID="g.a000...0076."

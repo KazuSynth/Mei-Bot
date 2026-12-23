@@ -6,8 +6,8 @@ import { AuthService } from '../src/security/auth-service.ts';
 import {
   GeminiChatService,
   sanitizeUsername,
-  type GeminiClientAdapter,
 } from '../src/services/gemini-service.ts';
+import type { GeminiWebAdapter, GeminiWebChatRequest } from '../src/services/gemini-web-adapter.ts';
 import { sanitizeLlmOutput } from '../src/services/mei-persona.ts';
 import type { StickerService } from '../src/services/sticker-service.ts';
 import type { VideoDownloaderService } from '../src/services/video-downloader.ts';
@@ -95,53 +95,46 @@ function createMockMessage(
 }
 
 describe('GeminiChatService & MessageRouter End-to-End Flow', () => {
-  it('chains interactions via previous_interaction_id, recovers on expiry, and resets on .newchat', async () => {
+  it('persists Gemini Web metadata across turns and resets cleanly on .newchat', async () => {
     const db = new BotDatabase(':memory:');
-    const calls: Array<{ input: string; previousId?: string }> = [];
-    let shouldFailFirstPrevious = false;
+    const calls: GeminiWebChatRequest[] = [];
     let counter = 0;
 
-    const fakeClient: GeminiClientAdapter = {
-      async createInteraction(params) {
-        calls.push({ input: params.input, previousId: params.previous_interaction_id });
-        if (shouldFailFirstPrevious && params.previous_interaction_id) {
-          shouldFailFirstPrevious = false;
-          throw new Error('404 interaction expired');
-        }
+    const fakeWeb: GeminiWebAdapter = {
+      async sendChat(req) {
+        calls.push(req);
         counter += 1;
-        return { id: `inter_${counter}`, output_text: `¡Hola desde Teselia! #${counter}` };
+        return {
+          text: `Hola desde Teselia #${counter}`,
+          metadata: [`cid_1`, `rid_${counter}`, `rcid_${counter}`],
+        };
+      },
+      async checkHealth() {
+        return { reachable: true, ready: true };
       },
     };
 
     const gemini = new GeminiChatService({
       db,
-      client: fakeClient,
-      model: 'gemini-helium',
+      webClient: fakeWeb,
       logger: createLogger('fatal'),
     });
 
     const chatId = 'trainer@s.whatsapp.net';
     const r1 = await gemini.sendMessage(chatId, 'Hola Mei');
-    assert.equal(r1, '¡Hola desde Teselia! #1');
-    assert.equal(calls[0]?.previousId, undefined);
+    assert.equal(r1, 'Hola desde Teselia #1');
+    assert.equal(calls[0]?.metadata, null);
 
     const r2 = await gemini.sendMessage(chatId, '¿Cuál es tu Pokémon inicial?');
-    assert.equal(r2, '¡Hola desde Teselia! #2');
-    assert.equal(calls[1]?.previousId, 'inter_1');
-
-    // Simulate expired server interaction -> automatic recovery using local history
-    shouldFailFirstPrevious = true;
-    const r3 = await gemini.sendMessage(chatId, '¿Seguimos?');
-    assert.equal(r3, '¡Hola desde Teselia! #3');
-    assert.equal(calls[2]?.previousId, 'inter_2');
-    assert.equal(calls[3]?.previousId, undefined);
-    assert.equal(calls[3]?.input.includes('Hola Mei'), true);
+    assert.equal(r2, 'Hola desde Teselia #2');
+    assert.deepEqual(calls[1]?.metadata, ['cid_1', 'rid_1', 'rcid_1']);
 
     // .newchat resets chain cleanly
     gemini.startNewChat(chatId);
-    const r4 = await gemini.sendMessage(chatId, 'Tema nuevo');
-    assert.equal(r4, '¡Hola desde Teselia! #4');
-    assert.equal(calls[4]?.previousId, undefined);
+    const r3 = await gemini.sendMessage(chatId, 'Tema nuevo');
+    assert.equal(r3, 'Hola desde Teselia #3');
+    assert.equal(calls[2]?.metadata, null);
+    assert.equal(calls[2]?.history.length, 0);
 
     db.close();
   });
@@ -165,16 +158,18 @@ describe('GeminiChatService & MessageRouter End-to-End Flow', () => {
       },
     });
 
-    const fakeClient: GeminiClientAdapter = {
-      async createInteraction(params) {
-        return { id: 'inter_x', output_text: `Mei responde a: ${params.input}` };
+    const fakeWeb: GeminiWebAdapter = {
+      async sendChat(req) {
+        return { text: `Mei responde a: ${req.prompt}`, metadata: ['cid_x', 'rid_x', 'rcid_x'] };
+      },
+      async checkHealth() {
+        return { reachable: true, ready: true };
       },
     };
 
     const gemini = new GeminiChatService({
       db,
-      client: fakeClient,
-      model: 'gemini-helium',
+      webClient: fakeWeb,
       logger: createLogger('fatal'),
     });
 
@@ -251,8 +246,10 @@ describe('GeminiChatService & MessageRouter End-to-End Flow', () => {
     const auth = new AuthService({ db, onOtpGenerated: () => {} });
     const gemini = new GeminiChatService({
       db,
-      client: { async createInteraction() { return { id: 'x', output_text: 'ok' }; } },
-      model: 'gemini-helium',
+      webClient: {
+        async sendChat() { return { text: 'ok', metadata: null }; },
+        async checkHealth() { return { reachable: true, ready: true }; },
+      },
       logger: createLogger('fatal'),
     });
 
@@ -314,13 +311,15 @@ describe('GeminiChatService & MessageRouter End-to-End Flow', () => {
     const auth = new AuthService({ db, onOtpGenerated: () => {} });
     const gemini = new GeminiChatService({
       db,
-      client: {
-        async createInteraction(params) {
-          geminiInputs.push(params.input);
-          return { id: 'inter_g', output_text: `Respuesta de Mei a: ${params.input}` };
+      webClient: {
+        async sendChat(req) {
+          geminiInputs.push(req.prompt);
+          return { text: `Respuesta de Mei a: ${req.prompt}`, metadata: ['cid_g', 'rid_g', 'rcid_g'] };
+        },
+        async checkHealth() {
+          return { reachable: true, ready: true };
         },
       },
-      model: 'gemini-helium',
       logger: createLogger('fatal'),
     });
 
@@ -411,7 +410,7 @@ describe('GeminiChatService & MessageRouter End-to-End Flow', () => {
       text: '.newchat',
     });
     await router.handleMessage(blockedReset.msg);
-    assert.equal(db.getChatSession(groupId)?.lastInteractionId, 'inter_g');
+    assert.equal(db.getChatSession(groupId)?.lastInteractionId, 'gweb:["cid_g","rid_g","rcid_g"]');
     assert.equal(db.getRecentMessages(groupId).length, 5); // 1 ambient + 4 turns
 
     // 6) `.user` updates a persistent custom nickname that isn't overwritten by WhatsApp pushName
@@ -524,8 +523,10 @@ describe('GeminiChatService & MessageRouter End-to-End Flow', () => {
     });
     const gemini = new GeminiChatService({
       db,
-      client: { async createInteraction() { return { id: 'x', output_text: 'ok' }; } },
-      model: 'gemini-helium',
+      webClient: {
+        async sendChat() { return { text: 'ok', metadata: null }; },
+        async checkHealth() { return { reachable: true, ready: true }; },
+      },
       logger: createLogger('fatal'),
     });
     const router = new MessageRouter({
@@ -621,13 +622,15 @@ describe('GeminiChatService & MessageRouter End-to-End Flow', () => {
     });
     const gemini = new GeminiChatService({
       db,
-      client: {
-        async createInteraction() {
+      webClient: {
+        async sendChat() {
           geminiCalls += 1;
-          return { id: `inter_${geminiCalls}`, output_text: 'Hola!' };
+          return { text: 'Hola!', metadata: [`cid_${geminiCalls}`, 'r1', 'rc1'] };
+        },
+        async checkHealth() {
+          return { reachable: true, ready: true };
         },
       },
-      model: 'gemini-helium',
       logger: createLogger('fatal'),
     });
     const router = new MessageRouter({
@@ -729,8 +732,10 @@ describe('GeminiChatService & MessageRouter End-to-End Flow', () => {
     });
     const gemini = new GeminiChatService({
       db,
-      client: { async createInteraction() { return { id: 'x', output_text: 'ok' }; } },
-      model: 'gemini-helium',
+      webClient: {
+        async sendChat() { return { text: 'ok', metadata: null }; },
+        async checkHealth() { return { reachable: true, ready: true }; },
+      },
       logger: createLogger('fatal'),
     });
     const router = new MessageRouter({
@@ -838,13 +843,15 @@ describe('GeminiChatService & MessageRouter End-to-End Flow', () => {
     const auth = new AuthService({ db, onOtpGenerated: () => {} });
     const gemini = new GeminiChatService({
       db,
-      client: {
-        async createInteraction(params) {
+      webClient: {
+        async sendChat(req) {
           llmCalls += 1;
-          return { id: `inter_${llmCalls}`, output_text: `OK: ${params.input}` };
+          return { text: `OK: ${req.prompt}`, metadata: [`cid_${llmCalls}`, 'r1', 'rc1'] };
+        },
+        async checkHealth() {
+          return { reachable: true, ready: true };
         },
       },
-      model: 'gemini-helium',
       logger: createLogger('fatal'),
     });
     const fakeStickers = {
@@ -1042,13 +1049,15 @@ describe('GeminiChatService & MessageRouter End-to-End Flow', () => {
 
     const gemini = new GeminiChatService({
       db,
-      client: {
-        async createInteraction(params) {
+      webClient: {
+        async sendChat(req) {
           llmCalls += 1;
-          return { id: `inter_${llmCalls}`, output_text: `OK: ${params.input}` };
+          return { text: `OK: ${req.prompt}`, metadata: [`cid_${llmCalls}`, 'r1', 'rc1'] };
+        },
+        async checkHealth() {
+          return { reachable: true, ready: true };
         },
       },
-      model: 'gemini-helium',
       logger: createLogger('fatal'),
       now: () => currentTime,
     });

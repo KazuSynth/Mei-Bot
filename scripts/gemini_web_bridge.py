@@ -4,29 +4,27 @@ Zero-dependency local loopback bridge for Mei-Bot -> Gemini Web.
 Uses 100% Python 3 standard library (no pip, no Rust/maturin, no curl_cffi),
 so it runs natively on BOTH Termux (ARM64 Android) and Arch Linux with ~15 MB RAM.
 
-Security & persistence:
-- Binds strictly to 127.0.0.1 (no LAN exposure)
-- Constant-time X-Mei-Bridge-Token authentication when MEI_GEMINI_WEB_TOKEN is set
+Performance & reliability:
+- Persistent HTTPS keep-alive connection (reuses TLS session across turns)
+- Targets Gemini Flash (fast model header) for low-latency WhatsApp replies
+- Binds strictly to 127.0.0.1 with constant-time X-Mei-Bridge-Token auth
 - Background session refresh thread (RotateCookies + periodic /app token refresh)
 - Persists per-chat [cid, rid, rcid] metadata in Mei-Bot's SQLite DB across restarts,
-  with automatic recovery from SQLite history if a web thread expires.
+  injecting learned group style/memory and recovering automatically from SQLite history.
 """
 
 from __future__ import annotations
 
 import hmac
-import http.cookiejar
+import http.client
 import json
 import os
 import random
 import re
 import signal
-import sys
+import ssl
 import threading
-import time
-import urllib.error
 import urllib.parse
-import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -61,12 +59,13 @@ BRIDGE_PORT = int(os.environ.get("MEI_GEMINI_WEB_PORT", "8085"))
 BRIDGE_TOKEN = os.environ.get("MEI_GEMINI_WEB_TOKEN", "").strip()
 REFRESH_INTERVAL_SEC = 540  # 9 minutes
 
-GEMINI_APP_URL = "https://gemini.google.com/app"
-GEMINI_GENERATE_URL = (
-    "https://gemini.google.com/_/BardChatUi/data/"
-    "assistant.lamda.BardFrontendService/StreamGenerate"
+GEMINI_HOST = "gemini.google.com"
+GEMINI_GENERATE_PATH = (
+    "/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate"
 )
-ROTATE_COOKIES_URL = "https://accounts.google.com/RotateCookies"
+FLASH_MODEL_ID = "fbb127bbb056c959"
+FLASH_MODEL_NUM = 1
+
 CHROME_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -81,11 +80,13 @@ class GeminiWebPureClient:
             psid = f"{psid}."
         self.psid = psid
         self.psidts = (secure_1psidts or "").strip() or None
-        self.jar = http.cookiejar.CookieJar()
-        self.opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.jar))
+        self.extra_cookies: dict[str, str] = {}
+        self.ssl_ctx = ssl.create_default_context()
+        self.conn: http.client.HTTPSConnection | None = None
         self.access_token = ""
         self.build_label = ""
         self.session_id = ""
+        self.session_uuid = str(uuid.uuid4()).upper()
         self.reqid = random.randint(10000, 99999)
         self.lock = threading.Lock()
         self.ready = False
@@ -93,16 +94,44 @@ class GeminiWebPureClient:
         self._stop_event = threading.Event()
         self._refresh_thread: threading.Thread | None = None
 
+    def _get_conn(self) -> http.client.HTTPSConnection:
+        if self.conn is None:
+            self.conn = http.client.HTTPSConnection(
+                GEMINI_HOST, timeout=40, context=self.ssl_ctx
+            )
+        return self.conn
+
+    def _reset_conn(self) -> None:
+        if self.conn is not None:
+            try:
+                self.conn.close()
+            except Exception:
+                pass
+            self.conn = None
+
+    def _capture_set_cookies(self, resp: http.client.HTTPResponse) -> None:
+        raw_cookies = resp.headers.get_all("Set-Cookie") or []
+        for header in raw_cookies:
+            first = header.split(";", 1)[0]
+            if "=" not in first:
+                continue
+            name, value = first.split("=", 1)
+            name = name.strip()
+            value = value.strip()
+            if not name or not value:
+                continue
+            if name == "__Secure-1PSIDTS":
+                self.psidts = value
+            elif name != "__Secure-1PSID":
+                self.extra_cookies[name] = value
+
     def _cookie_header(self) -> str:
         merged: dict[str, str] = {"__Secure-1PSID": self.psid}
         if self.psidts:
             merged["__Secure-1PSIDTS"] = self.psidts
-        for cookie in self.jar:
-            if cookie.name == "__Secure-1PSIDTS" and cookie.value:
-                self.psidts = cookie.value
-                merged["__Secure-1PSIDTS"] = cookie.value
-            elif cookie.name not in ("__Secure-1PSID", "__Secure-1PSIDTS") and cookie.value:
-                merged[cookie.name] = cookie.value
+        for name, value in self.extra_cookies.items():
+            if name not in ("__Secure-1PSID", "__Secure-1PSIDTS"):
+                merged[name] = value
         return "; ".join(f"{k}={v}" for k, v in merged.items())
 
     def _headers(self, extra: dict[str, str] | None = None) -> dict[str, str]:
@@ -111,24 +140,53 @@ class GeminiWebPureClient:
             "Origin": "https://gemini.google.com",
             "Referer": "https://gemini.google.com/",
             "X-Same-Domain": "1",
+            "Connection": "keep-alive",
             "Cookie": self._cookie_header(),
         }
         if extra:
             hdrs.update(extra)
         return hdrs
 
-    def init_session(self) -> None:
-        req = urllib.request.Request(GEMINI_APP_URL, headers=self._headers())
-        resp = self.opener.open(req, timeout=20)
-        final_url = str(resp.geturl())
-        html = resp.read().decode("utf-8", errors="ignore")
+    def _request_with_keepalive(
+        self,
+        method: str,
+        path: str,
+        headers: dict[str, str],
+        body: bytes | None = None,
+    ) -> tuple[int, dict[str, str], bytes]:
+        for attempt in range(2):
+            conn = self._get_conn()
+            try:
+                conn.request(method, path, body=body, headers=headers)
+                resp = conn.getresponse()
+                self._capture_set_cookies(resp)
+                data = resp.read()
+                status = resp.status
+                loc = resp.headers.get("Location") or ""
+                if resp.will_close:
+                    self._reset_conn()
+                return status, {"location": loc}, data
+            except (
+                http.client.HTTPException,
+                OSError,
+                TimeoutError,
+            ):
+                self._reset_conn()
+                if attempt == 1:
+                    raise
+        raise RuntimeError("No se pudo completar la petición HTTPS a Gemini Web.")
 
-        if "accounts.google.com" in final_url:
+    def init_session(self) -> None:
+        status, meta, raw = self._request_with_keepalive("GET", "/app", self._headers())
+        if status in (301, 302, 303, 307, 308) and "accounts.google.com" in meta["location"]:
             raise RuntimeError(
                 "Cookies inválidas o caducadas (Google redirigió al login). "
                 "Verifica que __Secure-1PSID termine en punto '.' y actualiza .env."
             )
+        if status != 200:
+            raise RuntimeError(f"gemini.google.com/app devolvió HTTP {status}.")
 
+        html = raw.decode("utf-8", errors="ignore")
         at_match = re.search(r'"SNlM0e":"([^"]+)"', html)
         bl_match = re.search(r'"cfb2h":"([^"]+)"', html)
         sid_match = re.search(r'"FdrFJe":"([^"]+)"', html)
@@ -148,17 +206,25 @@ class GeminiWebPureClient:
             while not self._stop_event.wait(REFRESH_INTERVAL_SEC):
                 with self.lock:
                     try:
-                        rot_req = urllib.request.Request(
-                            ROTATE_COOKIES_URL,
-                            data=b'[000,"-0000000000000000000"]',
-                            headers={
-                                "Content-Type": "application/json",
-                                "User-Agent": CHROME_UA,
-                                "Cookie": self._cookie_header(),
-                            },
-                            method="POST",
+                        acc_conn = http.client.HTTPSConnection(
+                            "accounts.google.com", timeout=15, context=self.ssl_ctx
                         )
-                        self.opener.open(rot_req, timeout=15).read()
+                        try:
+                            acc_conn.request(
+                                "POST",
+                                "/RotateCookies",
+                                body=b'[000,"-0000000000000000000"]',
+                                headers={
+                                    "Content-Type": "application/json",
+                                    "User-Agent": CHROME_UA,
+                                    "Cookie": self._cookie_header(),
+                                },
+                            )
+                            resp = acc_conn.getresponse()
+                            self._capture_set_cookies(resp)
+                            resp.read()
+                        finally:
+                            acc_conn.close()
                     except Exception:
                         pass
                     try:
@@ -171,8 +237,11 @@ class GeminiWebPureClient:
 
     def stop(self) -> None:
         self._stop_event.set()
+        self._reset_conn()
 
-    def send_message(self, prompt: str, metadata: list[str] | None = None) -> tuple[str, list[str] | None]:
+    def send_message(
+        self, prompt: str, metadata: list[str] | None = None
+    ) -> tuple[str, list[str] | None]:
         cur_reqid = self.reqid
         self.reqid += 100000
 
@@ -198,7 +267,7 @@ class GeminiWebPureClient:
         inner[59] = req_uuid
         inner[61] = []
         inner[68] = 1
-        inner[79] = 1
+        inner[79] = FLASH_MODEL_NUM
         inner[80] = 1
 
         freq = json.dumps([None, json.dumps(inner, ensure_ascii=False)], ensure_ascii=False)
@@ -210,19 +279,46 @@ class GeminiWebPureClient:
         if self.session_id:
             params["f.sid"] = self.session_id
 
-        url = f"{GEMINI_GENERATE_URL}?{urllib.parse.urlencode(params)}"
+        path = f"{GEMINI_GENERATE_PATH}?{urllib.parse.urlencode(params)}"
+        model_header = json.dumps(
+            [
+                1,
+                None,
+                None,
+                None,
+                FLASH_MODEL_ID,
+                None,
+                None,
+                0,
+                [4, 5, 6, 8],
+                None,
+                None,
+                1,
+                None,
+                None,
+                FLASH_MODEL_NUM,
+                1,
+                self.session_uuid,
+            ]
+        )
         headers = self._headers(
             {
                 "Content-Type": "application/x-www-form-urlencoded;charset=utf-8",
                 "x-goog-ext-525005358-jspb": f'["{req_uuid}",1]',
+                "x-goog-ext-525001261-jspb": model_header,
+                "x-goog-ext-73010989-jspb": "[0]",
+                "x-goog-ext-73010990-jspb": "[0,0,0]",
             }
         )
 
-        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-        raw = self.opener.open(req, timeout=45).read().decode("utf-8", errors="ignore")
+        status, _meta, raw_bytes = self._request_with_keepalive("POST", path, headers, body=body)
+        if status != 200:
+            raise RuntimeError(f"HTTP_{status}")
 
+        raw = raw_bytes.decode("utf-8", errors="ignore")
         text: str | None = None
         new_meta: list[str] | None = None
+
         for line in raw.splitlines():
             line = line.strip()
             if not line.startswith("["):
@@ -274,7 +370,7 @@ class GeminiWebPureClient:
 def format_history_lines(items: list[dict[str, Any]]) -> list[str]:
     lines: list[str] = []
     for item in items:
-        content = str(item.get("content") or "").strip().replace("\x00", "")[:300]
+        content = str(item.get("content") or "").strip().replace("\x00", "")[:260]
         if not content:
             continue
         if item.get("role") == "model":
@@ -297,35 +393,39 @@ def extract_ambient_since_last_reply(items: list[dict[str, Any]]) -> list[dict[s
 
 def build_seeded_prompt(req: dict[str, Any]) -> str:
     sections = [
-        "[Instrucciones de personaje — cumple esto siempre sin mencionarlo]",
+        "[Identidad y estilo — aplícalo siempre sin mencionarlo]",
         str(req.get("system_instruction") or "").strip(),
     ]
+    group_memory = str(req.get("group_memory") or "").strip()
+    if group_memory:
+        sections.extend(["", group_memory])
+
     history = req.get("history") if isinstance(req.get("history"), list) else []
-    history_lines = format_history_lines(history[-14:])
+    history_lines = format_history_lines(history[-12:])
     if history_lines:
-        sections.extend(["", "[Contexto reciente del chat (quién dijo qué)]", *history_lines])
-    sections.extend(["", "[Mensaje actual al que debes responder como Mei]", str(req.get("prompt") or "").strip()])
+        sections.extend(["", "[Conversación reciente]", *history_lines])
+
+    sections.extend(["", "[Responde ahora como Mei]", str(req.get("prompt") or "").strip()])
     return "\n".join(sections)
 
 
 def build_continuation_prompt(req: dict[str, Any]) -> str:
+    sections: list[str] = []
+    group_memory = str(req.get("group_memory") or "").strip()
+    if group_memory:
+        sections.append(group_memory)
+
     history = req.get("history") if isinstance(req.get("history"), list) else []
     ambient_lines = format_history_lines(extract_ambient_since_last_reply(history))
+    if ambient_lines:
+        sections.extend(["[Mensajes recientes del chat]", *ambient_lines])
+
     prompt_str = str(req.get("prompt") or "").strip()
-    if not ambient_lines:
-        return (
-            f"{prompt_str}\n"
-            "(Responde como Mei de Teselia: directo, relajado, sin emojis, 1-2 frases cortas salvo que pidan investigar.)"
-        )
-    return "\n".join(
-        [
-            "[Mensajes recientes en el chat antes de llamarte]",
-            *ambient_lines,
-            "",
-            "[Mensaje actual al que debes responder como Mei (sin emojis, directo, 1-2 frases cortas)]",
-            prompt_str,
-        ]
+    sections.append(
+        f"{prompt_str}\n"
+        "(Responde como Mei de Teselia: humana, directa, sin emojis ni muletillas de IA, 1-2 frases cortas salvo que pidan explicar algo.)"
     )
+    return "\n\n".join(sections)
 
 
 client_instance: GeminiWebPureClient | None = None
@@ -405,29 +505,31 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
                     return
                 except Exception as exc:
                     print(
-                        f"⚠️ Sesión web reiniciada para {req_data.get('chat_id')}: {type(exc).__name__}",
+                        f"⚠️ Sesión web reiniciada para {req_data.get('chat_id')}: {exc}",
                         flush=True,
                     )
 
-            # 2) Fresh persistent web conversation seeded with Mei persona + SQLite history
+            # 2) Fresh persistent web conversation seeded with Mei persona + group memory + SQLite history
             try:
                 text, new_meta = client_instance.send_message(build_seeded_prompt(req_data), None)
                 self._send_json(200, {"text": text, "metadata": new_meta})
                 return
-            except urllib.error.HTTPError as http_err:
-                # Re-init session once in case tokens rotated
-                if http_err.code in (400, 401, 403):
+            except Exception as exc:
+                err_str = str(exc)
+                if any(code in err_str for code in ("HTTP_400", "HTTP_401", "HTTP_403")):
                     try:
                         client_instance.init_session()
-                        text, new_meta = client_instance.send_message(build_seeded_prompt(req_data), None)
+                        text, new_meta = client_instance.send_message(
+                            build_seeded_prompt(req_data), None
+                        )
                         self._send_json(200, {"text": text, "metadata": new_meta})
                         return
                     except Exception as retry_err:
-                        self._send_json(401, {"detail": f"Cookies caducadas o rechazadas: {retry_err}"})
+                        self._send_json(
+                            401, {"detail": f"Cookies caducadas o rechazadas: {retry_err}"}
+                        )
                         return
-                self._send_json(502, {"detail": f"HTTP {http_err.code}: {http_err.reason}"})
-            except Exception as exc:
-                self._send_json(502, {"detail": f"{type(exc).__name__}: {exc}"})
+                self._send_json(502, {"detail": err_str})
 
 
 def main() -> None:
@@ -442,7 +544,7 @@ def main() -> None:
             client.init_session()
             client.start_background_refresh()
             print(
-                f"🌐 Gemini Web Bridge listo en http://{BRIDGE_HOST}:{BRIDGE_PORT} (Python stdlib · 0 dependencias)",
+                f"🌐 Gemini Web Bridge listo en http://{BRIDGE_HOST}:{BRIDGE_PORT} (Flash · Keep-Alive · 0 dependencias)",
                 flush=True,
             )
         except Exception as exc:

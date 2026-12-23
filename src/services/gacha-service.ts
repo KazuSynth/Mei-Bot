@@ -37,7 +37,7 @@ export const RARITY_TABLE: Record<GachaRarity, RarityInfo> = {
 
 export const GACHA_MAX_ROLLS = 3;
 export const GACHA_ROLL_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
-export const GACHA_CLAIM_COOLDOWN_MS = 30 * 60 * 1000; // 30 minutes
+export const GACHA_CLAIM_COOLDOWN_MS = 15 * 60 * 1000; // 15 minutes
 export const GACHA_DROP_EXPIRY_MS = 2 * 60 * 1000; // 2 minutes
 export const GACHA_ROLLER_PROTECTION_MS = 15 * 1000; // 15 seconds
 export const GACHA_TRADE_EXPIRY_MS = 60 * 1000; // 60 seconds
@@ -52,36 +52,34 @@ export function getMaxPlayerSalePrice(baseValue: number): number {
   return Math.max(1, safeBase * 3 - 1);
 }
 
-const JIKAN_BASE_URL = 'https://api.jikan.moe/v4';
 const ANILIST_GRAPHQL_URL = 'https://graphql.anilist.co';
-const JIKAN_MIN_INTERVAL_MS = 360; // <= 2.77 req/s (under Jikan's 3 req/s limit)
-const JIKAN_MAX_TOP_PAGE = 200;
-const JIKAN_TIMEOUT_MS = 4_500; // Fail fast to AniList fallback when Jikan is unreachable
-const JIKAN_CIRCUIT_COOLDOWN_MS = 3 * 60 * 1000; // Skip dead Jikan for 3 min before retrying
-const JIKAN_ENRICH_TIMEOUT_MS = 3_500;
+const ANILIST_MIN_INTERVAL_MS = 700; // <= ~85 req/min (comfortably under AniList's 90 req/min limit)
+const ANILIST_MAX_TOP_PAGE = 200; // Top 5,000 most popular anime/manga characters (25 per page)
 const ANILIST_TIMEOUT_MS = 8_000;
-const ANILIST_ID_OFFSET = 1_000_000_000;
-const ANILIST_FAV_SCALE = 2.5; // Align AniList favourites scale with MAL rarity thresholds
+const ANILIST_ID_OFFSET = 1_000_000_000; // Keeps IDs consistent with existing SQLite collections
 const IMAGE_TIMEOUT_MS = 10_000;
 const MAX_CARD_IMAGE_BYTES = 5 * 1024 * 1024; // 5 MB safety cap
 const CACHE_WARM_THRESHOLD = 150;
 const MAX_PENDING_DROPS = 500;
 const MAX_PENDING_TRADES = 200;
 
-const ALLOWED_JIKAN_HOSTS = new Set(['api.jikan.moe']);
 const ALLOWED_ANILIST_API_HOSTS = new Set(['graphql.anilist.co']);
-const ALLOWED_MAL_IMAGE_HOSTS = new Set(['cdn.myanimelist.net']);
-const ALLOWED_CARD_IMAGE_HOSTS = new Set(['cdn.myanimelist.net', 's4.anilist.co']);
+const ALLOWED_CARD_IMAGE_HOSTS = new Set(['s4.anilist.co', 'cdn.myanimelist.net']);
 
 /**
- * Computes card rarity & coin value strictly from MyAnimeList character favorites.
+ * Computes card rarity & coin value from AniList character favorites:
+ * - Mítico     (🔴 2,500 🪙): 25,000+ favs (top icons like Gojo, Luffy, Levi, Killua, Lelouch)
+ * - Legendario (🟡 1,000 🪙): 8,000 – 24,999 favs
+ * - Épico      (🟣   400 🪙): 2,000 – 7,999 favs
+ * - Raro       (🔵   150 🪙): 400 – 1,999 favs
+ * - Común      (⚪    50 🪙): < 400 favs
  */
 export function calculateRarityFromFavorites(favorites: number): RarityInfo {
   const safeFavs = Number.isFinite(favorites) && favorites > 0 ? Math.floor(favorites) : 0;
-  if (safeFavs >= 50_000) return RARITY_TABLE.mitico;
-  if (safeFavs >= 15_000) return RARITY_TABLE.legendario;
-  if (safeFavs >= 3_000) return RARITY_TABLE.epico;
-  if (safeFavs >= 500) return RARITY_TABLE.raro;
+  if (safeFavs >= 25_000) return RARITY_TABLE.mitico;
+  if (safeFavs >= 8_000) return RARITY_TABLE.legendario;
+  if (safeFavs >= 2_000) return RARITY_TABLE.epico;
+  if (safeFavs >= 400) return RARITY_TABLE.raro;
   return RARITY_TABLE.comun;
 }
 
@@ -131,35 +129,14 @@ export function formatDurationCompact(ms: number): string {
 }
 
 /**
- * Anti-SSRF validator for MyAnimeList card artwork URLs.
- * Strictly allows HTTPS on `cdn.myanimelist.net` resolving to public IPs only.
- */
-export async function validateMalImageUrl(
-  rawUrl: string,
-  dnsResolver?: DnsResolver,
-): Promise<string> {
-  return validateAllowedHostHttpsUrl(rawUrl, ALLOWED_MAL_IMAGE_HOSTS, dnsResolver);
-}
-
-/**
- * Anti-SSRF validator for card artwork URLs from official MAL (`cdn.myanimelist.net`)
- * or AniList fallback (`s4.anilist.co`) CDNs only.
+ * Anti-SSRF validator for card artwork URLs from official AniList (`s4.anilist.co`)
+ * or legacy cached MAL (`cdn.myanimelist.net`) CDNs resolving to public IPs only.
  */
 export async function validateCardImageUrl(
   rawUrl: string,
   dnsResolver?: DnsResolver,
 ): Promise<string> {
   return validateAllowedHostHttpsUrl(rawUrl, ALLOWED_CARD_IMAGE_HOSTS, dnsResolver);
-}
-
-function isUsableMalImageUrl(rawUrl: string | undefined): rawUrl is string {
-  if (!rawUrl || typeof rawUrl !== 'string') return false;
-  if (!rawUrl.startsWith('https://cdn.myanimelist.net/')) return false;
-  const lower = rawUrl.toLowerCase();
-  if (lower.includes('questionmark') || lower.includes('icon-banned')) {
-    return false;
-  }
-  return true;
 }
 
 function isUsableAniListImageUrl(rawUrl: string | undefined): rawUrl is string {
@@ -178,19 +155,6 @@ interface AniListCharacterItem {
   favourites?: number;
   image?: { large?: string };
   media?: { nodes?: Array<{ title?: { romaji?: string; english?: string } }> };
-}
-
-interface JikanTopCharacterItem {
-  mal_id?: number;
-  name?: string;
-  favorites?: number;
-  images?: {
-    jpg?: {
-      image_url?: string;
-    };
-  };
-  anime?: Array<{ anime?: { title?: string } }>;
-  manga?: Array<{ manga?: { title?: string } }>;
 }
 
 interface PendingDrop {
@@ -242,8 +206,18 @@ export type ClaimOutcome =
   | { status: 'not_found' }
   | { status: 'expired' }
   | { status: 'already_claimed' }
+  | { status: 'already_owned_in_group' }
   | { status: 'roller_protected'; retryAfterSeconds: number }
   | { status: 'cooldown'; retryAfterMs: number };
+
+export interface CooldownStatus {
+  rollsLeft: number;
+  maxRolls: number;
+  rollResetInMs: number;
+  claimReady: boolean;
+  claimRetryAfterMs: number;
+  coins: number;
+}
 
 export type ProposeTradeOutcome =
   | { status: 'proposed'; trade: PendingTradeProposal }
@@ -290,7 +264,7 @@ export interface GachaServiceOptions {
   dnsResolver?: DnsResolver;
   now?: () => number;
   randomIntFn?: (min: number, maxExclusive: number) => number;
-  jikanMinIntervalMs?: number;
+  apiMinIntervalMs?: number;
 }
 
 export class GachaService {
@@ -300,16 +274,15 @@ export class GachaService {
   private readonly dnsResolver?: DnsResolver;
   private readonly now: () => number;
   private readonly randomIntFn: (min: number, maxExclusive: number) => number;
-  private readonly jikanMinIntervalMs: number;
+  private readonly apiMinIntervalMs: number;
 
   private readonly pendingDrops = new Map<string, PendingDrop>();
   private readonly pendingTrades = new Map<string, PendingTradeProposal>();
   private readonly pendingSales = new Map<string, PendingPlayerSale>();
 
-  // Serialized rate limiter for Jikan API (strictly <= 3 req/s) + circuit breaker
-  private jikanQueue: Promise<void> = Promise.resolve();
-  private lastJikanRequestAt = 0;
-  private jikanUnhealthyUntil = 0;
+  // Serialized rate limiter for AniList GraphQL API (comfortably below 90 req/min)
+  private apiQueue: Promise<void> = Promise.resolve();
+  private lastApiRequestAt = 0;
 
   constructor(options: GachaServiceOptions) {
     this.db = options.db;
@@ -318,20 +291,21 @@ export class GachaService {
     this.dnsResolver = options.dnsResolver;
     this.now = options.now ?? (() => Date.now());
     this.randomIntFn = options.randomIntFn ?? ((min, max) => randomInt(min, max));
-    this.jikanMinIntervalMs = options.jikanMinIntervalMs ?? JIKAN_MIN_INTERVAL_MS;
+    this.apiMinIntervalMs = options.apiMinIntervalMs ?? ANILIST_MIN_INTERVAL_MS;
   }
 
   /**
-   * Executes `.r` for a registered user:
-   * enforces 5 rolls / 3h, selects a character via Jikan v4 + SQLite cache,
-   * validates & downloads the image strictly in memory (`Buffer`), and refunds on transient failure.
+   * Executes `.r` for a registered user inside a specific group:
+   * enforces 3 rolls / 15m per group, guarantees rolled characters are NOT already owned in this group,
+   * downloads image strictly in memory (`Buffer`), and refunds on transient failure.
    */
-  async rollCard(userPhone: string): Promise<RollOutcome> {
+  async rollCard(chatId: string, userPhone: string): Promise<RollOutcome> {
     const canonicalPhone = normalizeCanonicalUserId(userPhone);
     const now = this.now();
     this.pruneExpiredState(now);
 
     const rollSlot = this.db.consumeGachaRollAtomically(
+      chatId,
       canonicalPhone,
       GACHA_MAX_ROLLS,
       GACHA_ROLL_WINDOW_MS,
@@ -342,7 +316,7 @@ export class GachaService {
     }
 
     try {
-      const card = await this.pickRandomCharacterCard();
+      const card = await this.pickRandomUnownedCharacterCard(chatId);
       const imageBuffer = await this.downloadCardImage(card.imageUrl);
       return {
         status: 'rolled',
@@ -352,9 +326,40 @@ export class GachaService {
         nextResetInMs: rollSlot.nextResetInMs,
       };
     } catch (err) {
-      this.db.refundGachaRoll(canonicalPhone, GACHA_MAX_ROLLS);
+      this.db.refundGachaRoll(chatId, canonicalPhone, GACHA_MAX_ROLLS);
       throw err;
     }
+  }
+
+  getCooldownStatus(chatId: string, userPhone: string): CooldownStatus {
+    const canonical = normalizeCanonicalUserId(userPhone);
+    const now = this.now();
+    const state = this.db.getUserGachaState(chatId, canonical, GACHA_MAX_ROLLS);
+
+    let rollsLeft = Math.min(state.rollsLeft, GACHA_MAX_ROLLS);
+    let rollResetInMs = 0;
+    if (state.lastRollReset === 0 || now - state.lastRollReset >= GACHA_ROLL_WINDOW_MS) {
+      rollsLeft = GACHA_MAX_ROLLS;
+      rollResetInMs = 0;
+    } else if (rollsLeft < GACHA_MAX_ROLLS) {
+      rollResetInMs = Math.max(0, GACHA_ROLL_WINDOW_MS - (now - state.lastRollReset));
+    }
+
+    let claimReady = true;
+    let claimRetryAfterMs = 0;
+    if (state.lastClaimAt > 0 && now - state.lastClaimAt < GACHA_CLAIM_COOLDOWN_MS) {
+      claimReady = false;
+      claimRetryAfterMs = Math.max(0, GACHA_CLAIM_COOLDOWN_MS - (now - state.lastClaimAt));
+    }
+
+    return {
+      rollsLeft,
+      maxRolls: GACHA_MAX_ROLLS,
+      rollResetInMs,
+      claimReady,
+      claimRetryAfterMs,
+      coins: state.coins,
+    };
   }
 
   registerActiveDrop(params: {
@@ -434,6 +439,10 @@ export class GachaService {
     if (tx.status === 'already_claimed') {
       return { status: 'already_claimed' };
     }
+    if (tx.status === 'already_owned_in_group') {
+      drop.claimed = true;
+      return { status: 'already_owned_in_group' };
+    }
     if (tx.status === 'cooldown') {
       return { status: 'cooldown', retryAfterMs: tx.retryAfterMs };
     }
@@ -442,10 +451,10 @@ export class GachaService {
     return { status: 'claimed', card: drop.card, cardId: tx.cardId };
   }
 
-  getInventory(userPhone: string, rarityFilter?: GachaRarity): InventorySnapshot {
+  getInventory(chatId: string, userPhone: string, rarityFilter?: GachaRarity): InventorySnapshot {
     const canonical = normalizeCanonicalUserId(userPhone);
-    const allCards = this.db.listUserCards(canonical);
-    const state = this.db.getUserGachaState(canonical, GACHA_MAX_ROLLS);
+    const allCards = this.db.listUserCards(chatId, canonical);
+    const state = this.db.getUserGachaState(chatId, canonical, GACHA_MAX_ROLLS);
 
     const indexed: InventoryItem[] = [];
     for (let i = 0; i < allCards.length; i += 1) {
@@ -463,6 +472,7 @@ export class GachaService {
   }
 
   async getCardForDisplay(
+    chatId: string,
     userPhone: string,
     slotNumber: number,
   ): Promise<{ slot: number; card: UserCardRecord; imageBuffer: Buffer } | null> {
@@ -470,7 +480,7 @@ export class GachaService {
       return null;
     }
     const canonical = normalizeCanonicalUserId(userPhone);
-    const allCards = this.db.listUserCards(canonical);
+    const allCards = this.db.listUserCards(chatId, canonical);
     const card = allCards[slotNumber - 1];
     if (!card) {
       return null;
@@ -480,6 +490,7 @@ export class GachaService {
   }
 
   sellCard(
+    chatId: string,
     userPhone: string,
     slotNumber: number,
   ): { status: 'sold'; card: UserCardRecord; newCoins: number } | { status: 'not_found' } {
@@ -487,12 +498,12 @@ export class GachaService {
       return { status: 'not_found' };
     }
     const canonical = normalizeCanonicalUserId(userPhone);
-    const allCards = this.db.listUserCards(canonical);
+    const allCards = this.db.listUserCards(chatId, canonical);
     const card = allCards[slotNumber - 1];
     if (!card) {
       return { status: 'not_found' };
     }
-    return this.db.sellUserCardAtomically(canonical, card.id, GACHA_MAX_ROLLS);
+    return this.db.sellUserCardAtomically(chatId, canonical, card.id, GACHA_MAX_ROLLS);
   }
 
   proposeTrade(params: {
@@ -512,13 +523,13 @@ export class GachaService {
       return { status: 'self_trade' };
     }
 
-    const proposerCards = this.db.listUserCards(proposer);
+    const proposerCards = this.db.listUserCards(params.chatId, proposer);
     const proposerCard = proposerCards[params.proposerSlot - 1];
     if (!proposerCard) {
       return { status: 'proposer_card_not_found' };
     }
 
-    const targetCards = this.db.listUserCards(target);
+    const targetCards = this.db.listUserCards(params.chatId, target);
     const targetCard = targetCards[params.targetSlot - 1];
     if (!targetCard) {
       return { status: 'target_card_not_found' };
@@ -563,6 +574,7 @@ export class GachaService {
     }
 
     const swapped = this.db.swapUserCardsAtomically(
+      params.chatId,
       trade.proposerPhone,
       trade.proposerCard.id,
       trade.targetPhone,
@@ -604,7 +616,7 @@ export class GachaService {
       return { status: 'self_sale' };
     }
 
-    const sellerCards = this.db.listUserCards(seller);
+    const sellerCards = this.db.listUserCards(params.chatId, seller);
     const card = sellerCards[params.sellerSlot - 1];
     if (!card) {
       return { status: 'card_not_found' };
@@ -618,7 +630,7 @@ export class GachaService {
       return { status: 'price_too_high', baseValue: card.value, maxPrice };
     }
 
-    const buyerState = this.db.getUserGachaState(buyer, GACHA_MAX_ROLLS);
+    const buyerState = this.db.getUserGachaState(params.chatId, buyer, GACHA_MAX_ROLLS);
     if (buyerState.coins < params.price) {
       return {
         status: 'buyer_insufficient_coins',
@@ -666,6 +678,7 @@ export class GachaService {
     }
 
     const res = this.db.buyUserCardAtomically(
+      params.chatId,
       sale.sellerPhone,
       sale.buyerPhone,
       sale.card.id,
@@ -708,11 +721,11 @@ export class GachaService {
     } catch (err) {
       this.logger.warn(
         { err: err instanceof Error ? err.message : 'unknown' },
-        'Failed to fetch MAL card image',
+        'Failed to fetch AniList card image',
       );
       throw new AppError(
         'GACHA_IMAGE_FETCH_FAILED',
-        'Could not fetch card image from MAL CDN',
+        'Could not fetch card image from AniList CDN',
         '⚠️ No pude descargar la imagen del personaje en este momento. Intenta otra vez.',
       );
     }
@@ -720,8 +733,8 @@ export class GachaService {
     if (!res.ok) {
       throw new AppError(
         'GACHA_IMAGE_HTTP_ERROR',
-        `MAL CDN returned HTTP ${res.status}`,
-        '⚠️ MyAnimeList no devolvió la imagen de la carta. Intenta de nuevo.',
+        `Card image CDN returned HTTP ${res.status}`,
+        '⚠️ AniList no devolvió la imagen de la carta. Intenta de nuevo.',
       );
     }
 
@@ -752,74 +765,45 @@ export class GachaService {
     return buf;
   }
 
-  private async pickRandomCharacterCard(): Promise<GachaCardCacheRecord> {
+  private async pickRandomUnownedCharacterCard(chatId: string): Promise<GachaCardCacheRecord> {
+    const ownedInGroup = this.db.getOwnedMalIdsInChat(chatId);
     const cachedCount = this.db.countCachedGachaCards();
-    const shouldQueryRemote = cachedCount < CACHE_WARM_THRESHOLD || this.randomIntFn(0, 100) < 35;
+    const shouldQueryRemote = cachedCount < CACHE_WARM_THRESHOLD || this.randomIntFn(0, 100) < 40;
 
     let selected: GachaCardCacheRecord | null = null;
-    const now = this.now();
 
     if (shouldQueryRemote) {
-      const page = this.randomIntFn(1, JIKAN_MAX_TOP_PAGE + 1);
-
-      // 1) Primary: Jikan v4 (MyAnimeList), skipped briefly if circuit breaker tripped
-      if (now >= this.jikanUnhealthyUntil) {
-        try {
-          const pageCards = await this.fetchTopCharactersPage(page);
-          if (pageCards.length > 0) {
-            this.db.upsertGachaCardsBatch(pageCards);
-            selected = pageCards[this.randomIntFn(0, pageCards.length)] ?? null;
-          }
-        } catch (err) {
-          this.jikanUnhealthyUntil = this.now() + JIKAN_CIRCUIT_COOLDOWN_MS;
-          this.logger.warn(
-            { err: err instanceof Error ? err.message : 'unknown', cachedCount },
-            'Jikan /top/characters request failed; failing over to AniList GraphQL',
-          );
-        }
-      }
-
-      // 2) Resilient fallback: AniList GraphQL API (Cloudflare-backed, returns anime title + image in 1 call)
-      if (!selected) {
+      for (let attempt = 0; attempt < 3 && !selected; attempt += 1) {
+        const page = this.randomIntFn(1, ANILIST_MAX_TOP_PAGE + 1);
         try {
           const aniCards = await this.fetchAniListCharactersPage(page);
           if (aniCards.length > 0) {
             this.db.upsertGachaCardsBatch(aniCards);
-            selected = aniCards[this.randomIntFn(0, aniCards.length)] ?? null;
+            const unowned = aniCards.filter((c) => !ownedInGroup.has(c.malId));
+            if (unowned.length > 0) {
+              selected = unowned[this.randomIntFn(0, unowned.length)] ?? null;
+            }
           }
         } catch (err) {
           this.logger.warn(
             { err: err instanceof Error ? err.message : 'unknown', cachedCount },
-            'AniList fallback failed; attempting SQLite cache fallback',
+            'AniList GraphQL request failed; attempting SQLite unowned cache fallback',
           );
+          break;
         }
       }
     }
 
     if (!selected) {
-      selected = this.db.getRandomCachedGachaCard();
+      selected = this.db.getRandomUnownedCachedGachaCard(chatId);
     }
 
     if (!selected) {
       throw new AppError(
-        'JIKAN_UNAVAILABLE',
-        'Both Jikan and AniList APIs failed and cache is empty',
-        '⚠️ No pude conectar con los servidores de cartas ahora mismo. Revisa tu conexión e intenta en unos segundos (no gastaste tu tirada).',
+        'GACHA_NO_UNOWNED_CARDS',
+        'No unowned cards available from AniList or cache',
+        '⚠️ No pude encontrar una carta nueva disponible ahora mismo (ya tienen todas las de esta página o falló la conexión). Intenta de nuevo (no gastaste tu tirada).',
       );
-    }
-
-    // Best-effort enrichment for MAL cards missing anime/manga title (only while Jikan is healthy)
-    if (!selected.animeTitle && selected.malId < ANILIST_ID_OFFSET && this.now() >= this.jikanUnhealthyUntil) {
-      const enrichedTitle = await this.tryFetchCharacterPrimaryTitle(selected.malId);
-      if (enrichedTitle) {
-        const updated: GachaCardCacheRecord = {
-          ...selected,
-          animeTitle: enrichedTitle,
-          cachedAt: this.now(),
-        };
-        this.db.upsertGachaCardCache(updated);
-        selected = updated;
-      }
     }
 
     return selected;
@@ -846,25 +830,10 @@ export class GachaService {
       }
     }`;
 
-    const res = await this.fetchFn(url, {
-      method: 'POST',
-      redirect: 'error',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-        'User-Agent': 'Mei-Bot/1.0',
-      },
-      body: JSON.stringify({ query, variables: { page } }),
-      signal: AbortSignal.timeout(ANILIST_TIMEOUT_MS),
-    });
-
-    if (!res.ok) {
-      throw new Error(`AniList HTTP ${res.status}`);
-    }
-
-    const payload = (await res.json()) as {
+    const payload = await this.enqueueAniListGraphql<{
       data?: { Page?: { characters?: AniListCharacterItem[] } };
-    };
+    }>(url, query, { page });
+
     const items = Array.isArray(payload?.data?.Page?.characters)
       ? payload.data.Page.characters
       : [];
@@ -878,12 +847,11 @@ export class GachaService {
       if (rawId <= 0 || !name || !isUsableAniListImageUrl(imageUrl)) {
         continue;
       }
-      const rawFavs =
+      const favourites =
         typeof item.favourites === 'number' && Number.isFinite(item.favourites)
           ? Math.max(0, Math.trunc(item.favourites))
           : 0;
-      const scaledFavs = Math.round(rawFavs * ANILIST_FAV_SCALE);
-      const rarity = calculateRarityFromFavorites(scaledFavs);
+      const rarity = calculateRarityFromFavorites(favourites);
       const mediaTitle =
         item.media?.nodes?.[0]?.title?.romaji?.trim() ??
         item.media?.nodes?.[0]?.title?.english?.trim() ??
@@ -894,7 +862,7 @@ export class GachaService {
         name: name.slice(0, 100),
         animeTitle: mediaTitle ? mediaTitle.slice(0, 120) : null,
         imageUrl,
-        favorites: scaledFavs,
+        favorites: favourites,
         rarity: rarity.key,
         value: rarity.value,
         cachedAt: now,
@@ -904,103 +872,38 @@ export class GachaService {
     return cards;
   }
 
-  private async fetchTopCharactersPage(page: number): Promise<GachaCardCacheRecord[]> {
-    const url = await validateAllowedHostHttpsUrl(
-      `${JIKAN_BASE_URL}/top/characters?page=${page}`,
-      ALLOWED_JIKAN_HOSTS,
-      this.dnsResolver,
-    );
-
-    const payload = await this.enqueueJikanJson<{ data?: JikanTopCharacterItem[] }>(
-      url,
-      JIKAN_TIMEOUT_MS,
-    );
-
-    const items = Array.isArray(payload?.data) ? payload.data : [];
-    const now = this.now();
-    const cards: GachaCardCacheRecord[] = [];
-
-    for (const item of items) {
-      const malId = typeof item.mal_id === 'number' ? Math.trunc(item.mal_id) : 0;
-      const name = typeof item.name === 'string' ? item.name.trim() : '';
-      const imageUrl = item.images?.jpg?.image_url;
-      if (malId <= 0 || !name || !isUsableMalImageUrl(imageUrl)) {
-        continue;
-      }
-      const favorites =
-        typeof item.favorites === 'number' && Number.isFinite(item.favorites)
-          ? Math.max(0, Math.trunc(item.favorites))
-          : 0;
-      const rarity = calculateRarityFromFavorites(favorites);
-      const animeTitle =
-        item.anime?.[0]?.anime?.title?.trim() ??
-        item.manga?.[0]?.manga?.title?.trim() ??
-        null;
-
-      cards.push({
-        malId,
-        name: name.slice(0, 100),
-        animeTitle: animeTitle ? animeTitle.slice(0, 120) : null,
-        imageUrl,
-        favorites,
-        rarity: rarity.key,
-        value: rarity.value,
-        cachedAt: now,
-      });
-    }
-
-    return cards;
-  }
-
-  private async tryFetchCharacterPrimaryTitle(malId: number): Promise<string | null> {
-    try {
-      const url = await validateAllowedHostHttpsUrl(
-        `${JIKAN_BASE_URL}/characters/${malId}/full`,
-        ALLOWED_JIKAN_HOSTS,
-        this.dnsResolver,
-      );
-      const payload = await this.enqueueJikanJson<{
-        data?: {
-          anime?: Array<{ anime?: { title?: string } }>;
-          manga?: Array<{ manga?: { title?: string } }>;
-        };
-      }>(url, JIKAN_ENRICH_TIMEOUT_MS);
-
-      const title =
-        payload?.data?.anime?.[0]?.anime?.title?.trim() ??
-        payload?.data?.manga?.[0]?.manga?.title?.trim() ??
-        null;
-      return title ? title.slice(0, 120) : null;
-    } catch {
-      return null;
-    }
-  }
-
-  private enqueueJikanJson<T>(url: string, timeoutMs: number): Promise<T> {
-    const task = this.jikanQueue.then(async (): Promise<T> => {
-      const elapsed = this.now() - this.lastJikanRequestAt;
-      const waitMs = this.jikanMinIntervalMs - elapsed;
+  private enqueueAniListGraphql<T>(
+    url: string,
+    query: string,
+    variables: Record<string, unknown>,
+  ): Promise<T> {
+    const task = this.apiQueue.then(async (): Promise<T> => {
+      const elapsed = this.now() - this.lastApiRequestAt;
+      const waitMs = this.apiMinIntervalMs - elapsed;
       if (waitMs > 0) {
         await new Promise((resolve) => setTimeout(resolve, waitMs));
       }
-      this.lastJikanRequestAt = this.now();
+      this.lastApiRequestAt = this.now();
 
       const res = await this.fetchFn(url, {
+        method: 'POST',
         redirect: 'error',
         headers: {
+          'Content-Type': 'application/json',
           Accept: 'application/json',
           'User-Agent': 'Mei-Bot/1.0',
         },
-        signal: AbortSignal.timeout(timeoutMs),
+        body: JSON.stringify({ query, variables }),
+        signal: AbortSignal.timeout(ANILIST_TIMEOUT_MS),
       });
 
       if (!res.ok) {
-        throw new Error(`Jikan HTTP ${res.status}`);
+        throw new Error(`AniList HTTP ${res.status}`);
       }
       return (await res.json()) as T;
     });
 
-    this.jikanQueue = task.then(
+    this.apiQueue = task.then(
       () => undefined,
       () => undefined,
     );

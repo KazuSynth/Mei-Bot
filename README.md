@@ -19,7 +19,7 @@ Bot local de WhatsApp con personalidad de **Mei** (*Pokémon Negro 2 / Blanco 2*
 | `.x <url>` | Descarga videos de **X / Twitter** (`x.com`, `twitter.com`, `t.co`, `vxtwitter.com`, `fxtwitter.com`). |
 | `.yt <url>` | Descarga videos y Shorts de **YouTube** (`youtube.com`, `youtu.be`, `m.youtube.com`) con bloqueo de livestreams y límite de 35 MB. |
 | `.ig <url>` | Descarga Reels y videos públicos de **Instagram** (`instagram.com`, `ddinstagram.com`, `instagramez.com`) con protección anti-SSRF. |
-| `.r` / `.c` | **Minijuego de cartas anime (Jikan v4 / AniList):** `.r` tira una carta aleatoria (3 tiradas cada 15 min, caché SQLite, imágenes directas en memoria sin disco); `.c` respondiendo a la foto la reclama (1 cada 30 min, 15 s de protección para quien tiró, expira en 2 min, transacción atómica). |
+| `.r` / `.c` / `.cd` | **Minijuego de cartas anime (solo en grupos, sin repetidas por grupo):** `.r` tira una carta única del grupo (3 cada 15 min); `.c` respondiendo a la foto la reclama (1 cada 15 min, 15 s de protección, expira en 2 min); `.cd` muestra tus tiempos de enfriamiento y monedas de ese grupo. Las cartas obtenidas en un grupo pertenecen solo a ese grupo. |
 | `.inv` / `.coleccion` `[rareza]` | Muestra tus cartas numeradas (con filtro opcional: `comun`, `raro`, `epico`, `legendario`, `mitico`) y tu saldo de monedas. |
 | `.card <nº>` / `.vender` | `.card` muestra la foto y ficha completa; `.vender <nº>` vende al bot al valor base; `.vender <nº> @usuario <precio>` + `.comprar` (o `.aceptar`) vende a otro jugador con precio libre **sin triplicar** el valor base (`< 3x`). |
 | `.trade @usuario <tu_nº> <su_nº>` / `.aceptar` | Intercambio atómico de cartas entre dos usuarios registrados en un grupo (expira en 60 s). |
@@ -32,46 +32,18 @@ Bot local de WhatsApp con personalidad de **Mei** (*Pokémon Negro 2 / Blanco 2*
 
 ---
 
-## IA con Gemini Web Persistente (Opción A — Puente Python) y Respaldo Local
+## IA con Gemini Web Persistente (100% Python estándar · 0 dependencias) y Memoria de Grupo
 
-Mei-Bot soporta **Gemini Web persistente** mediante un puente local ligero en Python puro (`scripts/gemini_web_bridge.py` en `127.0.0.1:8085`, **100% biblioteca estándar de Python 3 — cero `pip`, cero Rust/C**, ~15 MB de RAM), guardando las sesiones en SQLite para mantener memoria persistente entre reinicios, tanto en **Arch Linux** como en **Termux (Redmi 9T)**:
+Mei-Bot utiliza exclusivamente **Gemini Web persistente** mediante un puente local ligero en Python puro (`scripts/gemini_web_bridge.py` en `127.0.0.1:8085`, **Flash + HTTPS Keep-Alive, ~15 MB RAM, sin `pip` ni Rust**), y aprende de forma local en SQLite los modismos y datos de los miembros de cada grupo (`group_style_memory` + `user_memory_facts`) para sonar natural y humana:
 
-1. Asegúrate de tener `python3` instalado (en Termux basta `pkg install -y python`, o corre `bash scripts/setup-gemini-web.sh`).
+1. Asegúrate de tener `python3` instalado (`pkg install -y python` en Termux o `sudo pacman -S python` en Arch).
 2. Guarda las cookies de tu cuenta secundaria en `.env` (`chmod 600`, ignorado por `.gitignore`):
    ```bash
    GEMINI_COOKIE_1PSID="g.a000...0076."
    GEMINI_COOKIE_1PSIDTS="sidts-..."
-   MEI_AI_PROVIDER=gemini_web
+   MEI_GEMINI_WEB_URL=http://127.0.0.1:8085
    ```
 3. Inicia normalmente con `./scripts/start-arch-sandbox.sh` (Arch) o `bash scripts/start-termux.sh` (Termux): el script levanta y cierra el puente Python automáticamente junto con el bot.
-   - Desde WhatsApp puedes cambiar de motor cuando quieras con `.admin ia web` o `.admin ia local`.
-
-### IA Local alternativa (Laptop Arch Linux & Redmi 9T Termux)
-
-Mei-Bot usa **IA 100% local por defecto** mediante un modelo ligero cuantizado **Q4_K_M** (`qwen2.5:1.5b`, ~1 GB de disco / ~1.2 GB RAM) y una **cola FIFO global (1 petición a la vez)** compartida entre todos los grupos y chats privados para que ni tu laptop ni tu Redmi 9T (4 GB RAM) se saturen. Si llegan varias peticiones juntas, Mei asigna turno (`#1`, `#2`, …) y responde en estricto orden de llegada.
-
-### En tu laptop con Arch Linux (Ollama)
-```bash
-./scripts/setup-local-ai-arch.sh
-```
-Luego inicia Mei-Bot normalmente con `./scripts/start-arch-sandbox.sh`.
-
-### En tu Redmi 9T con Termux F-Droid (`llama.cpp`)
-1. Instala y compila el servidor nativo ARM64 + descarga el modelo ligero:
-   ```bash
-   bash scripts/setup-local-ai-termux.sh
-   ```
-   *(Si Android cierra Termux por poca RAM, usa el modelo ultra-ligero de ~450 MB: `MEI_TERMUX_MODEL=0.5b bash scripts/setup-local-ai-termux.sh`)*
-2. En una pestaña de Termux arranca la IA local:
-   ```bash
-   bash scripts/start-local-ai-termux.sh
-   ```
-3. En otra pestaña de Termux arranca Mei-Bot:
-   ```bash
-   bash scripts/start-termux.sh
-   ```
-
-*(Opcional: si además configuraste una API Key de Gemini, el admin puede alternar en cualquier momento desde WhatsApp con `.admin ia local` o `.admin ia gemini`).*
 
 ---
 

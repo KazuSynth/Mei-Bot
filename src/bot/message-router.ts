@@ -1,5 +1,5 @@
 import type { Logger } from 'pino';
-import { AiProvider, type BinaryStatus } from '../config/config.ts';
+import type { BinaryStatus } from '../config/config.ts';
 import { normalizeCanonicalUserId } from '../db/database.ts';
 import type { AuthService } from '../security/auth-service.ts';
 import { extractUrlFromArgs, VideoPlatform } from '../security/url-validator.ts';
@@ -468,48 +468,6 @@ export class MessageRouter {
       return;
     }
 
-    if (sub === 'ia' || sub === 'motor') {
-      const choice = targetArg.toLowerCase();
-      if (choice === 'web' || choice === 'geminiweb' || choice === 'gemini_web') {
-        const ok = this.gemini.setActiveProvider(AiProvider.GeminiWeb);
-        await msg.replyText(
-          ok
-            ? `🌐 Motor IA cambiado a *Gemini Web* (${this.gemini.getActiveModelName()}).`
-            : '⚠️ El puente local de Gemini Web no está activo.',
-        );
-        return;
-      }
-      if (choice === 'local') {
-        const ok = this.gemini.setActiveProvider(AiProvider.Local);
-        await msg.replyText(
-          ok
-            ? `🧠 Motor IA cambiado a *Local* (${this.gemini.getActiveModelName()}).`
-            : '⚠️ No hay servidor de IA local configurado.',
-        );
-        return;
-      }
-      if (choice === 'gemini') {
-        if (this.gemini.setActiveProvider(AiProvider.Gemini)) {
-          await msg.replyText(
-            `☁️ Motor IA cambiado a *Gemini API* (${this.gemini.getActiveModelName()}).`,
-          );
-          return;
-        }
-        if (this.gemini.setActiveProvider(AiProvider.GeminiWeb)) {
-          await msg.replyText(
-            `🌐 Motor IA cambiado a *Gemini Web* (${this.gemini.getActiveModelName()}).`,
-          );
-          return;
-        }
-        await msg.replyText(
-          '⚠️ No hay Gemini Web ni API Key de Gemini configurados.',
-        );
-        return;
-      }
-      await msg.replyText('Usa `.admin ia web`, `.admin ia local` o `.admin ia gemini`.');
-      return;
-    }
-
     if (['quitar', 'ban', 'block', 'revoke', 'eliminar', 'remove'].includes(sub)) {
       const targetJid = this.resolveRevokeTarget(msg, targetArg);
       if (!targetJid) {
@@ -873,18 +831,10 @@ export class MessageRouter {
       blockedLines.push(`  *B${i + 1}.* ${formatChatLabel(item.chatId, groupName)}`);
     }
 
-    const activeProvider = this.gemini.getActiveProvider();
-    const providerLabel =
-      activeProvider === AiProvider.GeminiWeb
-        ? 'Gemini Web (Persistente)'
-        : activeProvider === AiProvider.Local
-          ? `Local (${this.gemini.getActiveModelName()})`
-          : `Gemini (${this.gemini.getActiveModelName()})`;
-
     return [
       '🛡️ *Panel Admin — Mei*',
       `🤖 *IA global:* ${this.gemini.isGlobalAiEnabled() ? 'Activa ✅' : 'Pausada ⏸️ (`.iaon` para reactivar)'}`,
-      `🧠 *Motor:* ${providerLabel}`,
+      `🧠 *Motor:* ${this.gemini.getActiveModelName()}`,
       '',
       '✅ *Chats con permiso activo:*',
       authLines.length > 0 ? authLines.join('\n') : '  _(ninguno activo)_',
@@ -901,7 +851,6 @@ export class MessageRouter {
       '• `.admin borraruser <nº | username | teléfono>` — Borra un user registrado.',
       '• `.admin ban30 <nº | username | teléfono>` — Banea a un usuario del bot por 30 minutos.',
       '• `.iaoff` / `.iaon` — Detiene o reactiva la IA en todos los chats y grupos.',
-      '• `.admin ia web` / `.admin ia local` — Cambia entre Gemini Web y la IA local.',
       '• `.admin quitar <nº | teléfono | @mención>` — Quita permisos y bloquea `.start` (si es grupo, Mei se sale sola).',
       '• `.admin permitir <B# | teléfono>` — Devuelve el permiso de usar `.start`.',
       '• `.admin add <teléfono | @mención>` — Da admin a otra persona *(solo admin principal)*.',
@@ -1038,6 +987,10 @@ export class MessageRouter {
 
       case CommandName.Claim:
         await this.handleGachaClaimCommand(msg);
+        return;
+
+      case CommandName.Cooldown:
+        await this.handleGachaCooldownCommand(msg);
         return;
 
       case CommandName.Inventory:
@@ -1366,13 +1319,6 @@ export class MessageRouter {
     const chatActive = this.gemini.isActiveSession(chatId);
     const authCount = this.auth.listAuthorizedChats().length;
     const blockedCount = this.auth.listBlockedChats().length;
-    const activeProvider = this.gemini.getActiveProvider();
-    const providerLabel =
-      activeProvider === AiProvider.GeminiWeb
-        ? 'Gemini Web (Persistente)'
-        : activeProvider === AiProvider.Local
-          ? `Local (${this.gemini.getActiveModelName()})`
-          : `Gemini (${this.gemini.getActiveModelName()})`;
 
     return [
       '⚡ *Estado de Mei*',
@@ -1380,7 +1326,7 @@ export class MessageRouter {
       `• Memoria: ~${memMb} MB`,
       `• Chats activos: ${authCount} | Bloqueados: ${blockedCount}`,
       `• IA global: ${this.gemini.isGlobalAiEnabled() ? 'Activa ✅' : 'Pausada ⏸️'}`,
-      `• Motor IA: ${providerLabel}`,
+      `• Motor IA: ${this.gemini.getActiveModelName()}`,
       `• Charla continua aquí: ${chatActive ? 'Activa 💬' : 'En pausa 💤'}`,
       `• FFmpeg: ${bins.ffmpeg.available ? '✅' : '❌'} | yt-dlp: ${bins.ytDlp.available ? '✅' : '⚠️'}`,
     ].join('\n');
@@ -1391,16 +1337,20 @@ export class MessageRouter {
       await msg.replyText('El minijuego de cartas no esta activado en esta instancia.');
       return;
     }
+    if (!msg.isGroup) {
+      await msg.replyText('🃏 El sistema de cartas solo funciona dentro de grupos.');
+      return;
+    }
 
     const canonicalUserId = normalizeCanonicalUserId(msg.senderId, msg.senderAltId);
     const username = this.gemini.getRegisteredUsername(msg.senderId, msg.senderAltId) ?? 'Usuario';
 
     await msg.sendTyping(true);
     try {
-      const outcome = await this.gacha.rollCard(canonicalUserId);
+      const outcome = await this.gacha.rollCard(msg.chatId, canonicalUserId);
       if (outcome.status === 'no_rolls') {
         await msg.replyText(
-          `🎲 *${username}*, ya gastaste tus *${GACHA_MAX_ROLLS} tiradas*. Vuelve a intentarlo en *${formatDurationCompact(outcome.nextResetInMs)}*.`,
+          `🎲 *${username}*, ya gastaste tus *${GACHA_MAX_ROLLS} tiradas* en este grupo. Recargan en *${formatDurationCompact(outcome.nextResetInMs)}* (usa \`.cd\` para consultar).`,
         );
         return;
       }
@@ -1413,7 +1363,7 @@ export class MessageRouter {
         `✨ *${outcome.card.name}*`,
         ...(outcome.card.animeTitle ? [`📺 *Obra:* ${outcome.card.animeTitle}`] : []),
         `${rarity.emoji} *Rareza:* ${rarity.label}`,
-        `❤️ *Favoritos MAL:* ${favsFormatted}`,
+        `❤️ *Favoritos:* ${favsFormatted}`,
         `🪙 *Valor:* ${valueFormatted} monedas`,
         '',
         `Responde a esta foto con \`.c\` para reclamarla (15s de protección para *${username}*, expira en 2 min).`,
@@ -1439,6 +1389,10 @@ export class MessageRouter {
       await msg.replyText('El minijuego de cartas no esta activado en esta instancia.');
       return;
     }
+    if (!msg.isGroup) {
+      await msg.replyText('🃏 El sistema de cartas solo funciona dentro de grupos.');
+      return;
+    }
 
     if (!msg.quotedMessageId) {
       await msg.replyText('🃏 Responde directamente a la foto de una carta tirada con `.r` usando `.c` para reclamarla.');
@@ -1462,7 +1416,8 @@ export class MessageRouter {
         await msg.replyText('⏱️ Demasiado tarde, esa carta expiró tras 2 minutos sin reclamarse.');
         return;
       case 'already_claimed':
-        await msg.replyText('😅 Te ganaron: esa carta ya fue reclamada.');
+      case 'already_owned_in_group':
+        await msg.replyText('😅 Te ganaron: esa carta ya pertenece a alguien en este grupo (no se repiten).');
         return;
       case 'roller_protected':
         await msg.replyText(
@@ -1471,22 +1426,61 @@ export class MessageRouter {
         return;
       case 'cooldown':
         await msg.replyText(
-          `⏳ *${username}*, solo puedes reclamar *1 carta cada 30 minutos*. Te faltan *${formatDurationCompact(outcome.retryAfterMs)}*.`,
+          `⏳ *${username}*, solo puedes reclamar *1 carta cada 15 minutos*. Te faltan *${formatDurationCompact(outcome.retryAfterMs)}* (usa \`.cd\` para ver tus tiempos).`,
         );
         return;
       case 'claimed': {
         const rarity = getRarityInfo(outcome.card.rarity);
         await msg.replyText(
-          `🎉 *${username}* reclamó a ${rarity.emoji} *${outcome.card.name}* (*${rarity.label}* · ${outcome.card.value.toLocaleString('en-US')} 🪙)! Revisa tu colección con \`.inv\`.`,
+          `🎉 *${username}* reclamó a ${rarity.emoji} *${outcome.card.name}* (*${rarity.label}* · ${outcome.card.value.toLocaleString('en-US')} 🪙)! Revisa tu colección de este grupo con \`.inv\`.`,
         );
         return;
       }
     }
   }
 
+  private async handleGachaCooldownCommand(msg: IncomingBotMessage): Promise<void> {
+    if (!this.gacha) {
+      await msg.replyText('El minijuego de cartas no esta activado en esta instancia.');
+      return;
+    }
+    if (!msg.isGroup) {
+      await msg.replyText('🃏 El sistema de cartas solo funciona dentro de grupos.');
+      return;
+    }
+
+    const canonicalUserId = normalizeCanonicalUserId(msg.senderId, msg.senderAltId);
+    const username = this.gemini.getRegisteredUsername(msg.senderId, msg.senderAltId) ?? 'Usuario';
+    const cd = this.gacha.getCooldownStatus(msg.chatId, canonicalUserId);
+
+    const rollLine =
+      cd.rollsLeft === cd.maxRolls
+        ? `🎲 *Tiradas (\`.r\`):* ${cd.rollsLeft}/${cd.maxRolls} — *Listo ✅*`
+        : cd.rollsLeft > 0
+          ? `🎲 *Tiradas (\`.r\`):* ${cd.rollsLeft}/${cd.maxRolls} — Recarga completa en *${formatDurationCompact(cd.rollResetInMs)}*`
+          : `🎲 *Tiradas (\`.r\`):* 0/${cd.maxRolls} — Recarga en *${formatDurationCompact(cd.rollResetInMs)}*`;
+
+    const claimLine = cd.claimReady
+      ? '🃏 *Reclamar (`.c`):* *Listo para reclamar ✅*'
+      : `🃏 *Reclamar (\`.c\`):* En enfriamiento — Faltan *${formatDurationCompact(cd.claimRetryAfterMs)}*`;
+
+    await msg.replyText(
+      [
+        `⏱️ *Enfriamiento de ${username} (este grupo)*`,
+        rollLine,
+        claimLine,
+        `🪙 *Monedas aquí:* ${cd.coins.toLocaleString('en-US')}`,
+      ].join('\n'),
+    );
+  }
+
   private async handleGachaInventoryCommand(msg: IncomingBotMessage, rawArgs: string): Promise<void> {
     if (!this.gacha) {
       await msg.replyText('El minijuego de cartas no esta activado en esta instancia.');
+      return;
+    }
+    if (!msg.isGroup) {
+      await msg.replyText('🃏 El sistema de cartas solo funciona dentro de grupos.');
       return;
     }
 
@@ -1501,10 +1495,10 @@ export class MessageRouter {
 
     const canonicalUserId = normalizeCanonicalUserId(msg.senderId, msg.senderAltId);
     const username = this.gemini.getRegisteredUsername(msg.senderId, msg.senderAltId) ?? 'Usuario';
-    const inv = this.gacha.getInventory(canonicalUserId, rarityFilter ?? undefined);
+    const inv = this.gacha.getInventory(msg.chatId, canonicalUserId, rarityFilter ?? undefined);
 
     const header = [
-      `🎒 *Colección de ${username}*`,
+      `🎒 *Colección de ${username} (este grupo)*`,
       `🃏 *Cartas:* ${inv.totalCards} · 🪙 *Monedas:* ${inv.coins.toLocaleString('en-US')}`,
     ];
     if (rarityFilter) {
@@ -1516,8 +1510,8 @@ export class MessageRouter {
       header.push(
         '',
         rarityFilter
-          ? 'No tienes cartas de esa rareza todavía.'
-          : 'Todavía no tienes cartas. Usa `.r` para tirar y `.c` respondiendo a la carta para reclamarla.',
+          ? 'No tienes cartas de esa rareza en este grupo todavía.'
+          : 'Todavía no tienes cartas en este grupo. Usa `.r` para tirar y `.c` respondiendo a la carta para reclamarla.',
       );
       await msg.replyText(header.join('\n'));
       return;
@@ -1552,6 +1546,10 @@ export class MessageRouter {
       await msg.replyText('El minijuego de cartas no esta activado en esta instancia.');
       return;
     }
+    if (!msg.isGroup) {
+      await msg.replyText('🃏 El sistema de cartas solo funciona dentro de grupos.');
+      return;
+    }
 
     const trimmed = rawArgs.trim();
     if (!/^\d{1,5}$/.test(trimmed)) {
@@ -1565,9 +1563,9 @@ export class MessageRouter {
 
     await msg.sendTyping(true);
     try {
-      const found = await this.gacha.getCardForDisplay(canonicalUserId, slotNumber);
+      const found = await this.gacha.getCardForDisplay(msg.chatId, canonicalUserId, slotNumber);
       if (!found) {
-        await msg.replyText(`No encontré la carta *#${slotNumber}* en tu inventario (\`.inv\`).`);
+        await msg.replyText(`No encontré la carta *#${slotNumber}* en tu inventario de este grupo (\`.inv\`).`);
         return;
       }
 
@@ -1576,7 +1574,7 @@ export class MessageRouter {
         `🃏 *Carta #${found.slot} — ${found.card.name}*`,
         ...(found.card.animeTitle ? [`📺 *Obra:* ${found.card.animeTitle}`] : []),
         `${rarity.emoji} *Rareza:* ${rarity.label}`,
-        `❤️ *Favoritos MAL:* ${found.card.favorites.toLocaleString('en-US')}`,
+        `❤️ *Favoritos:* ${found.card.favorites.toLocaleString('en-US')}`,
         `🪙 *Valor:* ${found.card.value.toLocaleString('en-US')} monedas`,
         `👤 *Colección de:* ${username}`,
       ].join('\n');
@@ -1592,6 +1590,10 @@ export class MessageRouter {
       await msg.replyText('El minijuego de cartas no esta activado en esta instancia.');
       return;
     }
+    if (!msg.isGroup) {
+      await msg.replyText('🃏 El sistema de cartas solo funciona dentro de grupos.');
+      return;
+    }
 
     const trimmed = rawArgs.trim();
 
@@ -1599,7 +1601,7 @@ export class MessageRouter {
     if (/^\d{1,5}$/.test(trimmed)) {
       const slotNumber = Number.parseInt(trimmed, 10);
       const canonicalUserId = normalizeCanonicalUserId(msg.senderId, msg.senderAltId);
-      const outcome = this.gacha.sellCard(canonicalUserId, slotNumber);
+      const outcome = this.gacha.sellCard(msg.chatId, canonicalUserId, slotNumber);
 
       if (outcome.status === 'not_found') {
         await msg.replyText(`No encontré la carta *#${slotNumber}* en tu colección.`);

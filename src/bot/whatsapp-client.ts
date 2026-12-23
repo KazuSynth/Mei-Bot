@@ -357,7 +357,7 @@ export class WhatsAppBotClient {
       this.logger.warn('Could not fetch latest WhatsApp Web version; using Baileys default');
     }
 
-    const baileysLogger = this.logger.child({ module: 'baileys' }, { level: 'warn' });
+    const baileysLogger = this.logger.child({ module: 'baileys' }, { level: 'error' });
 
     const sock = makeWASocket({
       version,

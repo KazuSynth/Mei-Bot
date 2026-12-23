@@ -32,8 +32,6 @@ trap cleanup_termux EXIT INT TERM
 
 export MEI_MAX_CONCURRENCY="${MEI_MAX_CONCURRENCY:-1}"
 export MEI_MAX_VIDEO_MB="${MEI_MAX_VIDEO_MB:-30}"
-export MEI_LOCAL_LLM_URL="${MEI_LOCAL_LLM_URL:-http://127.0.0.1:8080/v1}"
-export MEI_LOCAL_LLM_MODEL="${MEI_LOCAL_LLM_MODEL:-qwen2.5:1.5b}"
 export TMPDIR="${PROJECT_DIR}/runtime/tmp"
 
 # Auto-start zero-dependency Python Gemini Web bridge when .env has cookies
@@ -44,7 +42,6 @@ if [[ -f "${PROJECT_DIR}/.env" ]] && grep -qE '^GEMINI_COOKIE_1PSID=' "${PROJECT
     export MEI_GEMINI_WEB_PORT="${GEMINI_WEB_PORT}"
     export MEI_GEMINI_WEB_URL="http://127.0.0.1:${GEMINI_WEB_PORT}"
     export MEI_GEMINI_WEB_TOKEN="$("${GEMINI_WEB_PY}" -c 'import secrets; print(secrets.token_hex(16))')"
-    export MEI_AI_PROVIDER="${MEI_AI_PROVIDER:-gemini_web}"
 
     echo "🐍 Iniciando puente local Gemini Web en ${MEI_GEMINI_WEB_URL}..."
     "${GEMINI_WEB_PY}" "${PROJECT_DIR}/scripts/gemini_web_bridge.py" &
@@ -62,10 +59,9 @@ if [[ -f "${PROJECT_DIR}/.env" ]] && grep -qE '^GEMINI_COOKIE_1PSID=' "${PROJECT
     done
   else
     echo "⚠️ Detectado .env con cookies de Gemini Web, pero falta python3 (pkg install -y python)." >&2
-    export MEI_AI_PROVIDER="${MEI_AI_PROVIDER:-local}"
   fi
 else
-  export MEI_AI_PROVIDER="${MEI_AI_PROVIDER:-local}"
+  echo "⚠️ Falta .env con GEMINI_COOKIE_1PSID para la IA de Gemini Web." >&2
 fi
 
 cd "${PROJECT_DIR}"

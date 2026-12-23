@@ -1,30 +1,25 @@
-import { GoogleGenAI } from '@google/genai';
 import type { Logger } from 'pino';
-import { AiProvider } from '../config/config.ts';
 import {
   normalizeCanonicalUserId,
   type BotDatabase,
   type StoredUser,
   type UserTempBan,
 } from '../db/database.ts';
-import { AppError, ValidationError } from '../utils/errors.ts';
-import {
-  chooseLocalMaxTokens,
-  type LocalChatMessage,
-  type LocalLlmAdapter,
-} from './local-llm-adapter.ts';
+import { ValidationError } from '../utils/errors.ts';
 import type { GeminiWebAdapter } from './gemini-web-adapter.ts';
+import {
+  extractGroupStyleTerms,
+  extractUserFacts,
+  formatGroupMemoryBlock,
+} from './group-memory.ts';
 import { MEI_SYSTEM_INSTRUCTION, sanitizeLlmOutput } from './mei-persona.ts';
-
-const GEMINI_WEB_META_PREFIX = 'gweb:';
-const GEMINI_WEB_HISTORY_TURNS = 16;
 
 const MAX_USER_PROMPT_CHARS = 2500;
 const MAX_USERNAME_CHARS = 24;
 const MIN_USERNAME_CHARS = 2;
 const CHAT_IDLE_TIMEOUT_MS = 20 * 60 * 1000; // 20 minutes auto-pause for continuous DM mode
-const LOCAL_CONTEXT_TURNS = 6; // Lean context for fast prompt evaluation on CPU laptops & Redmi 9T
-const LOCAL_HISTORY_CLIP_CHARS = 180;
+const GEMINI_WEB_META_PREFIX = 'gweb:';
+const GEMINI_WEB_HISTORY_TURNS = 16;
 
 export interface SenderIdentity {
   userId: string;
@@ -38,23 +33,8 @@ export type UsernameRegistrationOutcome =
   | { status: 'taken' }
   | { status: 'invalid'; reason: 'empty' | 'spaces' | 'length' | 'chars' };
 
-export interface InteractionResult {
-  id: string;
-  output_text?: string | null;
-}
-
-export interface GeminiClientAdapter {
-  createInteraction(params: {
-    model: string;
-    input: string;
-    system_instruction: string;
-    previous_interaction_id?: string;
-    store: boolean;
-  }): Promise<InteractionResult>;
-}
-
 /**
- * Sanitizes a WhatsApp display name (pushName) before persisting or inserting into LLM context.
+ * Sanitizes a WhatsApp display name (pushName) before inserting into LLM context.
  * Blocks brackets, newlines, and control characters to prevent username-based prompt injection (LLM01).
  */
 export function sanitizeUsername(rawName: string | undefined, fallbackUserId: string): string {
@@ -78,131 +58,28 @@ export function sanitizeUsername(rawName: string | undefined, fallbackUserId: st
   return 'Usuario';
 }
 
-export function createGoogleGenAiAdapter(apiKey: string): GeminiClientAdapter {
-  const client = new GoogleGenAI({ apiKey });
-  return {
-    async createInteraction(params) {
-      const response = await client.interactions.create({
-        model: params.model,
-        input: params.input,
-        system_instruction: params.system_instruction,
-        previous_interaction_id: params.previous_interaction_id,
-        store: params.store,
-      });
-      return {
-        id: response.id,
-        output_text: response.output_text ?? null,
-      };
-    },
-  };
-}
-
 export interface GeminiServiceOptions {
   db: BotDatabase;
-  client?: GeminiClientAdapter;
-  webClient?: GeminiWebAdapter;
-  localClient?: LocalLlmAdapter;
-  defaultProvider?: AiProvider;
-  model: string;
-  localModel?: string;
+  webClient: GeminiWebAdapter;
   logger: Logger;
   now?: () => number;
 }
 
 export class GeminiChatService {
   private readonly db: BotDatabase;
-  private readonly client?: GeminiClientAdapter;
-  private readonly webClient?: GeminiWebAdapter;
-  private readonly localClient?: LocalLlmAdapter;
-  private readonly defaultProvider: AiProvider;
-  private readonly model: string;
-  private readonly localModel: string;
+  private readonly webClient: GeminiWebAdapter;
   private readonly logger: Logger;
   private readonly now: () => number;
 
   constructor(options: GeminiServiceOptions) {
     this.db = options.db;
-    this.client = options.client;
     this.webClient = options.webClient;
-    this.localClient = options.localClient;
-    this.model = options.model;
-    this.localModel = options.localModel ?? 'qwen2.5:1.5b';
-    this.defaultProvider =
-      options.defaultProvider ??
-      (options.webClient
-        ? AiProvider.GeminiWeb
-        : options.localClient
-          ? AiProvider.Local
-          : AiProvider.Gemini);
     this.logger = options.logger;
     this.now = options.now ?? (() => Date.now());
   }
 
-  getActiveProvider(): AiProvider {
-    const saved = this.db.getSetting('ai_provider');
-    if (saved === AiProvider.GeminiWeb && this.webClient) {
-      return AiProvider.GeminiWeb;
-    }
-    if (saved === AiProvider.Local && this.localClient) {
-      return AiProvider.Local;
-    }
-    if (saved === AiProvider.Gemini && this.client) {
-      return AiProvider.Gemini;
-    }
-    if (this.defaultProvider === AiProvider.GeminiWeb && this.webClient) {
-      return AiProvider.GeminiWeb;
-    }
-    if (this.defaultProvider === AiProvider.Local && this.localClient) {
-      return AiProvider.Local;
-    }
-    if (this.webClient) {
-      return AiProvider.GeminiWeb;
-    }
-    if (this.client) {
-      return AiProvider.Gemini;
-    }
-    return AiProvider.Local;
-  }
-
-  setActiveProvider(provider: AiProvider): boolean {
-    if (provider === AiProvider.GeminiWeb && !this.webClient) {
-      return false;
-    }
-    if (provider === AiProvider.Local && !this.localClient) {
-      return false;
-    }
-    if (provider === AiProvider.Gemini && !this.client) {
-      return false;
-    }
-    this.db.setSetting('ai_provider', provider, this.now());
-    return true;
-  }
-
   getActiveModelName(): string {
-    const provider = this.getActiveProvider();
-    if (provider === AiProvider.GeminiWeb) {
-      return 'Gemini Web (Persistente)';
-    }
-    return provider === AiProvider.Local ? this.localModel : this.model;
-  }
-
-  hasGeminiWebConfigured(): boolean {
-    return Boolean(this.webClient);
-  }
-
-  hasGeminiConfigured(): boolean {
-    return Boolean(this.client);
-  }
-
-  hasLocalConfigured(): boolean {
-    return Boolean(this.localClient);
-  }
-
-  async warmupLocalModel(): Promise<boolean> {
-    if (!this.localClient?.warmup) {
-      return false;
-    }
-    return this.localClient.warmup(this.localModel);
+    return 'Gemini Web (Persistente)';
   }
 
   /**
@@ -272,7 +149,6 @@ export class GeminiChatService {
     if (trimmed.length < MIN_USERNAME_CHARS || trimmed.length > MAX_USERNAME_CHARS) {
       return { status: 'invalid', reason: 'length' };
     }
-    // Single word only: letters (including accents), numbers, `_`, `-`, `.` (no spaces or injection chars)
     if (!/^[\p{L}\p{N}][\p{L}\p{N}_.-]{1,23}$/u.test(trimmed)) {
       return { status: 'invalid', reason: 'chars' };
     }
@@ -290,10 +166,6 @@ export class GeminiChatService {
     };
   }
 
-  /**
-   * Resolves the speaker display name for chat history/LLM context.
-   * Always prefers the registered phone-bound username and never elevates an unregistered user.
-   */
   resolveSpeakerName(userId: string, pushName?: string, senderAltId?: string): string {
     const canonicalId = normalizeCanonicalUserId(userId, senderAltId);
     const registered = this.db.getRegisteredUser(canonicalId);
@@ -304,15 +176,17 @@ export class GeminiChatService {
   }
 
   /**
-   * Passively records a normal group chat message (with its speaker's username)
-   * so Mei knows who said what before anyone mentions or replies to her.
+   * Passively records a normal group chat message AND learns group slang/expressions
+   * plus member facts in SQLite so Mei sounds like a real member of that specific group.
    * Does NOT grant AI/bot registration permission to unregistered users.
    */
   recordAmbientMessage(chatId: string, rawMessage: string, sender: SenderIdentity): string {
     const senderName = this.resolveSpeakerName(sender.userId, sender.pushName, sender.senderAltId);
     const cleaned = rawMessage.replace(/\u0000/g, '').trim().slice(0, 400);
     if (cleaned) {
-      this.db.appendChatMessage(chatId, 'user', cleaned, this.now(), senderName);
+      const now = this.now();
+      this.db.appendChatMessage(chatId, 'user', cleaned, now, senderName);
+      this.learnFromMessage(chatId, cleaned, sender, senderName, now);
     }
     return senderName;
   }
@@ -377,67 +251,42 @@ export class GeminiChatService {
   ): Promise<string> {
     const userMessage = rawMessage.replace(/\u0000/g, '').trim();
     if (!userMessage) {
-      throw new ValidationError('Empty prompt', 'Escríbeme algo para que pueda responderte ✨');
+      throw new ValidationError('Empty prompt', 'Escríbeme algo para que pueda responderte.');
     }
     if (userMessage.length > MAX_USER_PROMPT_CHARS) {
       throw new ValidationError(
         'Prompt exceeds character cap',
-        `Tu mensaje es demasiado largo (máximo ${MAX_USER_PROMPT_CHARS} caracteres). ¡Intenta dividirlo un poco!`,
+        `Tu mensaje es demasiado largo (máximo ${MAX_USER_PROMPT_CHARS} caracteres). Divídelo un poco.`,
       );
     }
 
     const senderName = sender
       ? this.resolveSpeakerName(sender.userId, sender.pushName, sender.senderAltId)
       : null;
+    const now = this.now();
+
+    if (sender && senderName) {
+      this.learnFromMessage(chatId, userMessage, sender, senderName, now);
+    }
+
     const formattedInput = senderName ? `${senderName} dice: ${userMessage}` : userMessage;
-    const provider = this.getActiveProvider();
-
-    if (provider === AiProvider.GeminiWeb) {
-      return this.sendViaGeminiWeb(chatId, userMessage, formattedInput, senderName);
-    }
-    if (provider === AiProvider.Local) {
-      return this.sendViaLocalLlm(chatId, userMessage, formattedInput, senderName);
-    }
-    return this.sendViaGemini(chatId, userMessage, formattedInput, senderName);
-  }
-
-  private parseWebSessionMetadata(lastInteractionId: string | null | undefined): string[] | null {
-    if (!lastInteractionId || !lastInteractionId.startsWith(GEMINI_WEB_META_PREFIX)) {
-      return null;
-    }
-    try {
-      const parsed: unknown = JSON.parse(lastInteractionId.slice(GEMINI_WEB_META_PREFIX.length));
-      if (Array.isArray(parsed) && parsed.every((item) => typeof item === 'string')) {
-        return parsed as string[];
-      }
-      return null;
-    } catch {
-      return null;
-    }
-  }
-
-  private async sendViaGeminiWeb(
-    chatId: string,
-    userMessage: string,
-    formattedInput: string,
-    senderName: string | null,
-  ): Promise<string> {
-    if (!this.webClient) {
-      throw new AppError(
-        'GEMINI_WEB_NOT_CONFIGURED',
-        'Gemini Web bridge adapter not configured',
-        'El puente de Gemini Web no esta configurado.',
-      );
-    }
-
     const session = this.db.getChatSession(chatId);
     const existingMeta = this.parseWebSessionMetadata(session?.lastInteractionId);
     const history = this.db.getRecentMessages(chatId, GEMINI_WEB_HISTORY_TURNS);
+
+    // Just-in-time retrieval of learned group style & speaker facts
+    const priorityUserId = sender
+      ? normalizeCanonicalUserId(sender.userId, sender.senderAltId)
+      : undefined;
+    const styleTerms = this.db.getTopGroupStyleTerms(chatId, 2, 10);
+    const facts = this.db.getChatMemoryFacts(chatId, priorityUserId, 10);
+    const groupMemory = formatGroupMemoryBlock(styleTerms, facts);
 
     const response = await this.webClient.sendChat({
       chatId,
       prompt: formattedInput,
       systemInstruction: MEI_SYSTEM_INSTRUCTION,
+      groupMemory,
       history: history.map((m) => ({
         role: m.role,
         senderName: m.senderName,
@@ -461,155 +310,51 @@ export class GeminiChatService {
       updatedAt: timestamp,
     });
 
+    this.logger.debug({ chatId, hasMeta: Boolean(response.metadata) }, 'Gemini Web turn completed');
     return sanitizedReply;
   }
 
-  private async sendViaLocalLlm(
+  private learnFromMessage(
     chatId: string,
-    userMessage: string,
-    formattedInput: string,
-    senderName: string | null,
-  ): Promise<string> {
-    if (!this.localClient) {
-      throw new AppError(
-        'LOCAL_LLM_NOT_CONFIGURED',
-        'Local LLM adapter not configured',
-        '⚠️ La IA local no está configurada.',
-      );
-    }
-
-    const history = this.db.getRecentMessages(chatId, LOCAL_CONTEXT_TURNS);
-    const messages: LocalChatMessage[] = [
-      { role: 'system', content: MEI_SYSTEM_INSTRUCTION },
-      ...history.map((m): LocalChatMessage => {
-        const clipped = m.content.slice(0, LOCAL_HISTORY_CLIP_CHARS);
-        return {
-          role: m.role === 'model' ? 'assistant' : 'user',
-          content: m.role === 'user' && m.senderName ? `${m.senderName} dice: ${clipped}` : clipped,
-        };
-      }),
-      { role: 'user', content: formattedInput },
-    ];
-
-    const rawReply = await this.localClient.completeChat({
-      model: this.localModel,
-      messages,
-      maxTokens: chooseLocalMaxTokens(userMessage),
-      temperature: 0.8,
-    });
-
-    const sanitizedReply = sanitizeLlmOutput(rawReply);
-    const timestamp = this.now();
-    const existing = this.db.getChatSession(chatId);
-
-    this.db.appendChatMessage(chatId, 'user', userMessage, timestamp, senderName);
-    this.db.appendChatMessage(chatId, 'model', sanitizedReply, timestamp + 1, 'Mei');
-    this.db.upsertChatSession({
-      chatId,
-      active: true,
-      lastInteractionId: existing?.lastInteractionId ?? null,
-      updatedAt: timestamp,
-    });
-
-    return sanitizedReply;
-  }
-
-  private async sendViaGemini(
-    chatId: string,
-    userMessage: string,
-    formattedInput: string,
-    senderName: string | null,
-  ): Promise<string> {
-    if (!this.client) {
-      throw new AppError(
-        'GEMINI_NOT_CONFIGURED',
-        'Gemini API key not configured',
-        '⚠️ Gemini no tiene API Key configurada. Usa IA local con `.admin ia local`.',
-      );
-    }
-
-    const session = this.db.getChatSession(chatId);
-    const previousId = session?.lastInteractionId ?? undefined;
-
-    let interaction: InteractionResult;
+    text: string,
+    sender: SenderIdentity,
+    senderName: string,
+    now: number,
+  ): void {
     try {
-      interaction = await this.client.createInteraction({
-        model: this.model,
-        input: formattedInput,
-        system_instruction: MEI_SYSTEM_INSTRUCTION,
-        previous_interaction_id: previousId,
-        store: true,
-      });
-    } catch (err) {
-      if (previousId) {
-        this.logger.warn(
-          { chatId, err: err instanceof Error ? err.message : 'unknown' },
-          'Previous Gemini interaction failed or expired; recovering from local rolling context',
-        );
-        const recoveryInput = this.buildRecoveryPrompt(chatId, formattedInput);
-        try {
-          interaction = await this.client.createInteraction({
-            model: this.model,
-            input: recoveryInput,
-            system_instruction: MEI_SYSTEM_INSTRUCTION,
-            store: true,
-          });
-        } catch (retryErr) {
-          this.logger.error(
-            { chatId, err: retryErr instanceof Error ? retryErr.message : 'unknown' },
-            'Gemini recovery request failed',
-          );
-          throw new AppError(
-            'GEMINI_ERROR',
-            'Gemini API request failed after recovery attempt',
-            '⚠️ No pude conectar con Gemini en este momento. Revisa tu cuota o intenta de nuevo en unos segundos.',
-          );
-        }
-      } else {
-        this.logger.error(
-          { chatId, err: err instanceof Error ? err.message : 'unknown' },
-          'Gemini API request failed',
-        );
-        throw new AppError(
-          'GEMINI_ERROR',
-          'Gemini API request failed',
-          '⚠️ No pude conectar con Gemini en este momento. Revisa tu API Key o intenta de nuevo en unos segundos.',
-        );
+      const styleTerms = extractGroupStyleTerms(text);
+      if (styleTerms.length > 0) {
+        this.db.recordGroupStyleTerms(chatId, styleTerms, now);
       }
+
+      const facts = extractUserFacts(text);
+      if (facts.length > 0) {
+        const canonicalId = normalizeCanonicalUserId(sender.userId, sender.senderAltId);
+        for (const fact of facts) {
+          this.db.upsertUserMemoryFact(chatId, canonicalId, senderName, fact, now);
+        }
+      }
+    } catch (err) {
+      // Memory writes must never block chat responses (memory-systems guideline)
+      this.logger.warn(
+        { chatId, err: err instanceof Error ? err.message : 'unknown' },
+        'Non-fatal error updating group learning memory',
+      );
     }
-
-    const sanitizedReply = sanitizeLlmOutput(interaction.output_text ?? '');
-    const timestamp = this.now();
-
-    this.db.appendChatMessage(chatId, 'user', userMessage, timestamp, senderName);
-    this.db.appendChatMessage(chatId, 'model', sanitizedReply, timestamp + 1, 'Mei');
-    this.db.upsertChatSession({
-      chatId,
-      active: true,
-      lastInteractionId: interaction.id,
-      updatedAt: timestamp,
-    });
-
-    return sanitizedReply;
   }
 
-  private buildRecoveryPrompt(chatId: string, latestFormattedInput: string): string {
-    const history = this.db.getRecentMessages(chatId, 16);
-    if (history.length === 0) {
-      return latestFormattedInput;
+  private parseWebSessionMetadata(lastInteractionId: string | null | undefined): string[] | null {
+    if (!lastInteractionId || !lastInteractionId.startsWith(GEMINI_WEB_META_PREFIX)) {
+      return null;
     }
-    const transcript = history
-      .map((m) => {
-        const speaker = m.role === 'model' ? 'Mei' : m.senderName ?? 'Usuario';
-        return `${speaker} dice: ${m.content.slice(0, 300)}`;
-      })
-      .join('\n');
-
-    return [
-      'Contexto reciente de nuestra conversación (solo referencia de memoria):',
-      transcript,
-      '',
-      `Nuevo mensaje -> ${latestFormattedInput}`,
-    ].join('\n');
+    try {
+      const parsed: unknown = JSON.parse(lastInteractionId.slice(GEMINI_WEB_META_PREFIX.length));
+      if (Array.isArray(parsed) && parsed.every((item) => typeof item === 'string')) {
+        return parsed as string[];
+      }
+      return null;
+    } catch {
+      return null;
+    }
   }
 }

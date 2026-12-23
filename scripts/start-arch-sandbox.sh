@@ -28,7 +28,6 @@ if [[ -f "${PROJECT_DIR}/.env" ]] && grep -qE '^GEMINI_COOKIE_1PSID=' "${PROJECT
     export MEI_GEMINI_WEB_PORT="${GEMINI_WEB_PORT}"
     export MEI_GEMINI_WEB_URL="http://127.0.0.1:${GEMINI_WEB_PORT}"
     export MEI_GEMINI_WEB_TOKEN="$("${GEMINI_WEB_PY}" -c 'import secrets; print(secrets.token_hex(16))')"
-    export MEI_AI_PROVIDER="${MEI_AI_PROVIDER:-gemini_web}"
 
     echo "🐍 Iniciando puente local Gemini Web en ${MEI_GEMINI_WEB_URL}..."
     "${GEMINI_WEB_PY}" "${PROJECT_DIR}/scripts/gemini_web_bridge.py" &
@@ -103,7 +102,7 @@ if [[ -f "${PROJECT_DIR}/.env" ]]; then
 fi
 
 # Pass through optional config vars (never raw Google cookies)
-for var in MEI_LOG_LEVEL MEI_AI_PROVIDER MEI_LOCAL_LLM_URL MEI_LOCAL_LLM_MODEL MEI_GEMINI_WEB_URL MEI_GEMINI_WEB_TOKEN MEI_GEMINI_MODEL MEI_MAX_VIDEO_MB MEI_MAX_CONCURRENCY MEI_ADMIN_NUMBERS; do
+for var in MEI_LOG_LEVEL MEI_GEMINI_WEB_URL MEI_GEMINI_WEB_TOKEN MEI_MAX_VIDEO_MB MEI_MAX_CONCURRENCY MEI_ADMIN_NUMBERS; do
   if [[ -n "${!var:-}" ]]; then
     BWRAP_ARGS+=(--setenv "${var}" "${!var}")
   fi

@@ -1,5 +1,4 @@
-import { AppError } from '../utils/errors.ts';
-import { validateLocalLlmBaseUrl } from './local-llm-adapter.ts';
+import { AppError, SecurityError, ValidationError } from '../utils/errors.ts';
 
 export interface GeminiWebHistoryEntry {
   role: 'user' | 'model';
@@ -11,6 +10,7 @@ export interface GeminiWebChatRequest {
   chatId: string;
   prompt: string;
   systemInstruction: string;
+  groupMemory?: string | null;
   history: GeminiWebHistoryEntry[];
   metadata?: string[] | null;
 }
@@ -33,9 +33,46 @@ export interface GeminiWebAdapter {
 
 const BRIDGE_REQUEST_TIMEOUT_MS = 60_000;
 const BRIDGE_HEALTH_TIMEOUT_MS = 3_000;
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 
 /**
- * HTTP client for the local Python `gemini-webapi` bridge (`scripts/gemini_web_bridge.py`).
+ * Validates that the local Gemini Web bridge URL strictly points to loopback
+ * (`127.0.0.1`, `localhost`, or `[::1]`) to prevent SSRF or leaking chat data over the LAN.
+ */
+export function validateLoopbackBridgeUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new ValidationError(
+      'Invalid Gemini Web bridge URL',
+      'La URL del puente de Gemini Web no es válida.',
+    );
+  }
+
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new SecurityError(
+      'BRIDGE_INVALID_SCHEME',
+      `Disallowed bridge scheme: ${parsed.protocol}`,
+      '⚠️ Solo se permite http:// o https:// para el puente local.',
+    );
+  }
+
+  if (!LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase())) {
+    throw new SecurityError(
+      'BRIDGE_NON_LOOPBACK',
+      `Refusing non-loopback bridge host: ${parsed.hostname}`,
+      '⚠️ Por seguridad, el puente de Gemini Web solo puede apuntar a 127.0.0.1 o localhost.',
+    );
+  }
+
+  parsed.hash = '';
+  return parsed.toString().replace(/\/+$/, '');
+}
+
+/**
+ * HTTP client for the local Python Gemini Web bridge (`scripts/gemini_web_bridge.py`).
  * Strictly restricted to loopback (`127.0.0.1` / `localhost` / `[::1]`) for anti-SSRF defense
  * and optionally authenticated with a per-boot `X-Mei-Bridge-Token` header.
  */
@@ -44,7 +81,7 @@ export function createGeminiWebBridgeAdapter(
   bridgeToken?: string,
   fetchFn: typeof fetch = fetch,
 ): GeminiWebAdapter {
-  const baseUrl = validateLocalLlmBaseUrl(rawBaseUrl);
+  const baseUrl = validateLoopbackBridgeUrl(rawBaseUrl);
 
   const authHeaders = (): Record<string, string> => {
     const headers: Record<string, string> = {
@@ -69,6 +106,7 @@ export function createGeminiWebBridgeAdapter(
             chat_id: req.chatId,
             prompt: req.prompt,
             system_instruction: req.systemInstruction,
+            group_memory: req.groupMemory ?? null,
             history: req.history.map((h) => ({
               role: h.role,
               sender_name: h.senderName,
@@ -82,14 +120,14 @@ export function createGeminiWebBridgeAdapter(
         throw new AppError(
           'GEMINI_WEB_UNREACHABLE',
           `Gemini Web bridge unreachable at ${baseUrl}: ${err instanceof Error ? err.message : 'unknown'}`,
-          'No pude conectar con el puente de Gemini Web local. Revisa que este corriendo en tu terminal.',
+          'No pude conectar con el puente local de Gemini Web. Revisa que `.env` tenga tus cookies y reinicia el bot.',
         );
       }
 
       if (!res.ok) {
         const body = await res.text().catch(() => '');
         const cookieHint =
-          res.status === 401 || /cookie|psid|snlm0e|auth/i.test(body)
+          res.status === 401 || /cookie|psid|snlm0e|auth|caduc/i.test(body)
             ? ' Parece que caducaron las cookies de Gemini Web en `.env`.'
             : '';
         throw new AppError(

@@ -7,28 +7,16 @@ import type { LogLevel } from '../utils/logger.ts';
 
 const execFileAsync = promisify(execFile);
 
-export const AiProvider = {
-  Local: 'local',
-  Gemini: 'gemini',
-  GeminiWeb: 'gemini_web',
-} as const;
-
-export type AiProvider = (typeof AiProvider)[keyof typeof AiProvider];
-
 const EnvSchema = z.object({
   MEI_LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug']).default('info'),
-  MEI_AI_PROVIDER: z.enum(['local', 'gemini', 'gemini_web']).default('local'),
-  MEI_LOCAL_LLM_URL: z.string().trim().min(1).default('http://127.0.0.1:11434/v1'),
-  MEI_LOCAL_LLM_MODEL: z.string().trim().min(1).max(120).default('qwen2.5:1.5b'),
   MEI_GEMINI_WEB_URL: z.string().trim().min(1).default('http://127.0.0.1:8085'),
   MEI_GEMINI_WEB_TOKEN: z.string().trim().optional(),
-  MEI_GEMINI_MODEL: z.string().trim().min(1).max(80).default('gemini-helium'),
   MEI_MAX_VIDEO_MB: z.coerce.number().int().min(5).max(80).default(35),
   MEI_MAX_CONCURRENCY: z.coerce.number().int().min(1).max(4).default(1),
   MEI_FFMPEG_BIN: z.string().trim().min(1).default('ffmpeg'),
   MEI_FFPROBE_BIN: z.string().trim().min(1).default('ffprobe'),
   MEI_YTDLP_BIN: z.string().trim().min(1).default('yt-dlp'),
-  MEI_RUNTIME_DIR: z.string().trim().min(1).optional(),
+  MEI_RUNTIME_DIR: z.string().trim().optional(),
   MEI_ADMIN_NUMBERS: z.string().trim().optional(),
 });
 
@@ -48,12 +36,8 @@ export interface AppConfig {
   readonly vaultPath: string;
   readonly dbPath: string;
   readonly logLevel: LogLevel;
-  readonly aiProvider: AiProvider;
-  readonly localLlmUrl: string;
-  readonly localLlmModel: string;
   readonly geminiWebUrl: string;
   readonly geminiWebToken?: string;
-  readonly geminiModel: string;
   readonly maxVideoBytes: number;
   readonly maxConcurrency: number;
   readonly isTermux: boolean;
@@ -97,12 +81,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, projectRoot = p
     vaultPath: resolve(dataDir, 'vault.enc.json'),
     dbPath: resolve(dataDir, 'mei-bot.sqlite'),
     logLevel: parsed.MEI_LOG_LEVEL,
-    aiProvider: parsed.MEI_AI_PROVIDER,
-    localLlmUrl: parsed.MEI_LOCAL_LLM_URL,
-    localLlmModel: parsed.MEI_LOCAL_LLM_MODEL,
     geminiWebUrl: parsed.MEI_GEMINI_WEB_URL,
     geminiWebToken: parsed.MEI_GEMINI_WEB_TOKEN || undefined,
-    geminiModel: parsed.MEI_GEMINI_MODEL,
     maxVideoBytes: parsed.MEI_MAX_VIDEO_MB * 1024 * 1024,
     maxConcurrency: parsed.MEI_MAX_CONCURRENCY,
     isTermux,

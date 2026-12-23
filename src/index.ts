@@ -2,7 +2,7 @@ import { rmSync } from 'node:fs';
 import closeWithGrace from 'close-with-grace';
 import { MessageRouter } from './bot/message-router.ts';
 import { WhatsAppBotClient } from './bot/whatsapp-client.ts';
-import { AiProvider, inspectBinaries, loadConfig, type AppConfig } from './config/config.ts';
+import { inspectBinaries, loadConfig, type AppConfig } from './config/config.ts';
 import { BotDatabase } from './db/database.ts';
 import { AuthService } from './security/auth-service.ts';
 import { TempSandbox } from './security/temp-sandbox.ts';
@@ -16,9 +16,8 @@ import {
   type VaultPayload,
 } from './security/vault.ts';
 import { GachaService } from './services/gacha-service.ts';
-import { createGoogleGenAiAdapter, GeminiChatService } from './services/gemini-service.ts';
+import { GeminiChatService } from './services/gemini-service.ts';
 import { createGeminiWebBridgeAdapter } from './services/gemini-web-adapter.ts';
-import { createOpenAiCompatibleLocalAdapter } from './services/local-llm-adapter.ts';
 import { StickerService } from './services/sticker-service.ts';
 import { VideoDownloaderService } from './services/video-downloader.ts';
 import { Semaphore } from './utils/concurrency.ts';
@@ -26,17 +25,12 @@ import { createLogger } from './utils/logger.ts';
 import { promptLine, promptSecret } from './utils/prompt-cli.ts';
 
 async function bootstrapConfig(config: AppConfig): Promise<VaultPayload> {
-  // 1) Fast password-free startup when local config already exists
   if (localConfigExists(config.localConfigPath)) {
     return loadLocalConfig(config.localConfigPath);
   }
 
-  const defaultLocalUrl = config.isTermux ? 'http://127.0.0.1:8080/v1' : config.localLlmUrl;
-
-  // 2) One-time automatic migration if user previously had an encrypted vault.enc.json
   if (vaultExists(config.vaultPath)) {
     console.log('\n✨ Migración única: quitando contraseña de arranque de Mei-Bot.');
-    console.log('   Ingresa tu clave anterior UNA última vez para conservar tus datos (o ENTER para configurar de nuevo).');
     const oldPassword = await promptSecret('   Clave anterior (ENTER para omitir): ');
     if (oldPassword) {
       try {
@@ -50,16 +44,14 @@ async function bootstrapConfig(config: AppConfig): Promise<VaultPayload> {
             : migrated.adminNumbers ?? [];
 
         const updated: VaultPayload = {
-          ...migrated,
-          aiProvider: AiProvider.Local,
-          localLlmUrl: defaultLocalUrl,
-          localLlmModel: config.localLlmModel,
+          whatsappPairingPhone: migrated.whatsappPairingPhone,
           adminNumbers,
+          chatPasswordHash: migrated.chatPasswordHash,
+          createdAt: migrated.createdAt,
           updatedAt: new Date().toISOString(),
         };
         saveLocalConfig(config.localConfigPath, updated);
         rmSync(config.vaultPath, { force: true });
-        console.log('✅ ¡Listo! Ya no se volverá a pedir contraseña y la IA local quedó activada.\n');
         return updated;
       } catch {
         console.warn('⚠️ Clave incorrecta; pasando a configuración inicial.\n');
@@ -67,43 +59,27 @@ async function bootstrapConfig(config: AppConfig): Promise<VaultPayload> {
     }
   }
 
-  // 3) First-time setup (Local AI default — no startup password, Gemini API key optional)
   console.log('\n╔══════════════════════════════════════════════════════════════╗');
   console.log('║           ✨ Configuración inicial de Mei-Bot ✨             ║');
-  console.log('║   IA Local (Arch / Redmi 9T) · Sin contraseña de arranque    ║');
+  console.log('║     Gemini Web Persistente · Sin contraseña de arranque      ║');
   console.log('╚══════════════════════════════════════════════════════════════╝\n');
 
-  console.log(`1) Motor de IA local (por defecto: ${config.localLlmModel} en ${defaultLocalUrl}):`);
-  console.log('   Presiona ENTER para aceptar los valores recomendados para laptop / Redmi 9T.');
-  const inputUrl = (await promptLine(`   URL servidor local [${defaultLocalUrl}]: `)).trim() || defaultLocalUrl;
-  const inputModel =
-    (await promptLine(`   Modelo local [${config.localLlmModel}]: `)).trim() || config.localLlmModel;
-
-  console.log('\n2) API Key de Gemini (OPCIONAL, por si quieres alternar con `.admin ia gemini`):');
-  const rawGeminiKey = (await promptSecret('   Gemini API Key (ENTER para usar solo IA local): ')).trim();
-  const geminiApiKey = rawGeminiKey.length >= 10 ? rawGeminiKey : undefined;
-
-  console.log('\n3) Número de WhatsApp administrador (para `.admin`, `.iaoff`, `.iaon`):');
+  console.log('1) Número de WhatsApp administrador principal (para `.admin`, `.ls`, `.iaoff`, `.iaon`):');
   console.log('   Escribe tu número principal con código de país sin "+" (ej. 5491122334455).');
   const rawAdmin = (await promptLine('   Número admin (ENTER para omitir): ')).replace(/[^\d]/g, '');
   const adminNumbers = rawAdmin.length >= 8 && rawAdmin.length <= 15 ? [rawAdmin] : [];
 
-  console.log('\n4) Clave opcional de chat privado para `.start` (además del OTP en terminal):');
+  console.log('\n2) Clave opcional de chat privado para `.start` (además del OTP en terminal):');
   const optionalChatPass = (await promptSecret('   Clave opcional para DM (ENTER para omitir): ')).trim();
   const chatPasswordHash = optionalChatPass.length >= 6 ? hashSecret(optionalChatPass) : undefined;
 
-  console.log('\n5) Vinculación de WhatsApp (cuenta secundaria):');
+  console.log('\n3) Vinculación de WhatsApp (cuenta secundaria):');
   console.log('   Escribe el número del bot (sin "+") para Pairing Code, o ENTER para código QR.');
   const rawPhone = (await promptLine('   Número para Pairing Code (ENTER para QR): ')).replace(/[^\d]/g, '');
   const whatsappPairingPhone = rawPhone.length >= 8 && rawPhone.length <= 15 ? rawPhone : undefined;
 
   const nowIso = new Date().toISOString();
   const payload: VaultPayload = {
-    aiProvider: AiProvider.Local,
-    localLlmUrl: inputUrl,
-    localLlmModel: inputModel,
-    geminiApiKey,
-    geminiModel: config.geminiModel,
     whatsappPairingPhone,
     adminNumbers,
     chatPasswordHash,
@@ -129,37 +105,22 @@ async function main(): Promise<void> {
     console.warn('⚠️ FFmpeg no detectado: los comandos .s y .sa requieren ffmpeg instalado.');
   }
   if (!binaries.ytDlp.available) {
-    console.warn('⚠️ yt-dlp no detectado: .yt y el respaldo de .tk/.x requieren yt-dlp instalado.');
+    console.warn('⚠️ yt-dlp no detectado: .yt, .ig y el respaldo de .tk/.x requieren yt-dlp instalado.');
   }
 
   const savedConfig = await bootstrapConfig(config);
-
-  const localUrl = process.env.MEI_LOCAL_LLM_URL || savedConfig.localLlmUrl || config.localLlmUrl;
-  const localModel =
-    process.env.MEI_LOCAL_LLM_MODEL || savedConfig.localLlmModel || config.localLlmModel;
 
   const webAdapter = createGeminiWebBridgeAdapter(config.geminiWebUrl, config.geminiWebToken);
   const webHealth = await webAdapter.checkHealth();
   if (webHealth.reachable && webHealth.ready) {
     console.log(`🌐 Gemini Web (Puente Python) conectado y listo en ${config.geminiWebUrl}`);
   } else if (webHealth.reachable) {
-    console.warn(`⚠️ Puente Gemini Web en ${config.geminiWebUrl} responde pero no está listo: ${webHealth.error ?? 'error de sesión'}`);
-  }
-
-  const defaultProvider: AiProvider =
-    (process.env.MEI_AI_PROVIDER as AiProvider | undefined) ??
-    (webHealth.reachable && webHealth.ready ? AiProvider.GeminiWeb : savedConfig.aiProvider ?? config.aiProvider);
-
-  const localAdapter = createOpenAiCompatibleLocalAdapter(localUrl);
-  const localHealth = await localAdapter.checkHealth();
-  if (localHealth.reachable) {
-    console.log(`🧠 IA Local conectada en ${localUrl} (modelo: ${localModel})`);
-  } else if (!(webHealth.reachable && webHealth.ready)) {
-    console.warn(`⚠️ IA Local no detectada en ${localUrl}.`);
     console.warn(
-      config.isTermux
-        ? '   Iníciala en otra sesión de Termux con: bash scripts/start-local-ai-termux.sh'
-        : '   En Arch Linux instálala/iníciala con: ./scripts/setup-local-ai-arch.sh (o `ollama serve`)',
+      `⚠️ Puente Gemini Web en ${config.geminiWebUrl} responde pero no está listo: ${webHealth.error ?? 'revisa tus cookies en .env'}`,
+    );
+  } else {
+    console.warn(
+      `⚠️ Puente Gemini Web no detectado en ${config.geminiWebUrl}. Asegúrate de tener GEMINI_COOKIE_1PSID en .env y arrancar con start-arch-sandbox.sh / start-termux.sh.`,
     );
   }
 
@@ -191,34 +152,11 @@ async function main(): Promise<void> {
     },
   });
 
-  const webConfigured = webHealth.reachable || process.env.MEI_AI_PROVIDER === AiProvider.GeminiWeb;
-
   const geminiService = new GeminiChatService({
     db,
-    client: savedConfig.geminiApiKey ? createGoogleGenAiAdapter(savedConfig.geminiApiKey) : undefined,
-    webClient: webConfigured ? webAdapter : undefined,
-    localClient: localAdapter,
-    defaultProvider,
-    model: savedConfig.geminiModel || config.geminiModel,
-    localModel,
+    webClient: webAdapter,
     logger,
   });
-
-  if (
-    webConfigured &&
-    process.env.MEI_AI_PROVIDER === AiProvider.GeminiWeb
-  ) {
-    geminiService.setActiveProvider(AiProvider.GeminiWeb);
-  }
-
-  if (localHealth.reachable && geminiService.getActiveProvider() === AiProvider.Local) {
-    console.log(`🔥 Precargando ${localModel} en RAM (keep_alive 60m) para respuestas rápidas...`);
-    void geminiService.warmupLocalModel().then((warmed) => {
-      if (warmed) {
-        console.log(`✅ Modelo ${localModel} listo y caliente en memoria.`);
-      }
-    });
-  }
 
   const stickerService = new StickerService({
     ffmpegBin: config.bins.ffmpeg,

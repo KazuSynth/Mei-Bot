@@ -38,11 +38,12 @@ const ScryptHashSchema = z.object({
 });
 
 export const VaultPayloadSchema = z.object({
-  aiProvider: z.enum(['local', 'gemini', 'gemini_web']).default('local'),
-  localLlmUrl: z.string().trim().min(1).max(256).default('http://127.0.0.1:11434/v1'),
-  localLlmModel: z.string().trim().min(1).max(120).default('qwen2.5:1.5b'),
-  geminiApiKey: z.string().trim().min(10).max(256).optional(),
-  geminiModel: z.string().trim().min(1).max(80).default('gemini-helium'),
+  // Legacy optional fields kept so existing runtime/data/config.json files load seamlessly
+  aiProvider: z.enum(['local', 'gemini', 'gemini_web']).optional(),
+  localLlmUrl: z.string().trim().max(256).optional(),
+  localLlmModel: z.string().trim().max(120).optional(),
+  geminiApiKey: z.string().trim().max(256).optional(),
+  geminiModel: z.string().trim().max(80).optional(),
   whatsappPairingPhone: z.string().regex(/^\d{8,15}$/).optional(),
   adminNumbers: z.array(z.string().regex(/^\d{8,15}$/)).default([]),
   chatPasswordHash: ScryptHashSchema.optional(),

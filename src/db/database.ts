@@ -73,11 +73,25 @@ export interface UserCardRecord {
 }
 
 export interface UserGachaStateRecord {
+  chatId: string;
   userPhone: string;
   rollsLeft: number;
   lastRollReset: number;
   lastClaimAt: number;
   coins: number;
+}
+
+export interface GroupStyleTermRecord {
+  phrase: string;
+  count: number;
+  lastSeenAt: number;
+}
+
+export interface UserMemoryFactRecord {
+  userId: string;
+  username: string;
+  fact: string;
+  updatedAt: number;
 }
 
 export type ConsumeRollResult =
@@ -87,7 +101,8 @@ export type ConsumeRollResult =
 export type AtomicClaimResult =
   | { status: 'claimed'; cardId: number; obtainedAt: number }
   | { status: 'cooldown'; retryAfterMs: number }
-  | { status: 'already_claimed' };
+  | { status: 'already_claimed' }
+  | { status: 'already_owned_in_group' };
 
 export type AtomicSellResult =
   | { status: 'sold'; card: UserCardRecord; newCoins: number }
@@ -236,7 +251,7 @@ export class BotDatabase {
       );
 
       CREATE INDEX IF NOT EXISTS idx_user_cards_owner
-        ON user_cards (user_phone, obtained_at ASC, id ASC);
+        ON user_cards (chat_id, user_phone, obtained_at ASC, id ASC);
 
       CREATE TABLE IF NOT EXISTS user_gacha_state (
         user_phone TEXT PRIMARY KEY,
@@ -245,6 +260,40 @@ export class BotDatabase {
         last_claim_at INTEGER NOT NULL DEFAULT 0,
         coins INTEGER NOT NULL DEFAULT 0
       );
+
+      CREATE TABLE IF NOT EXISTS group_gacha_state (
+        chat_id TEXT NOT NULL,
+        user_phone TEXT NOT NULL,
+        rolls_left INTEGER NOT NULL DEFAULT 3,
+        last_roll_reset INTEGER NOT NULL DEFAULT 0,
+        last_claim_at INTEGER NOT NULL DEFAULT 0,
+        coins INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (chat_id, user_phone)
+      );
+
+      CREATE TABLE IF NOT EXISTS group_style_memory (
+        chat_id TEXT NOT NULL,
+        phrase TEXT NOT NULL,
+        count INTEGER NOT NULL DEFAULT 1,
+        last_seen_at INTEGER NOT NULL,
+        PRIMARY KEY (chat_id, phrase)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_group_style_chat_count
+        ON group_style_memory (chat_id, count DESC, last_seen_at DESC);
+
+      CREATE TABLE IF NOT EXISTS user_memory_facts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        chat_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        username TEXT NOT NULL,
+        fact TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        UNIQUE(chat_id, user_id, fact)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_user_memory_facts_chat
+        ON user_memory_facts (chat_id, updated_at DESC);
 
       CREATE TABLE IF NOT EXISTS chat_messages (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -319,6 +368,53 @@ export class BotDatabase {
         ON users (username_lower)
         WHERE is_custom = 1 AND username_lower IS NOT NULL;
     `);
+
+    // Deduplicate any pre-existing duplicate (chat_id, mal_id) cards before enforcing no-repeat rule
+    this.db.exec(`
+      DELETE FROM user_cards
+      WHERE id NOT IN (
+        SELECT MIN(id) FROM user_cards GROUP BY chat_id, mal_id
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_user_cards_unique_per_group
+        ON user_cards (chat_id, mal_id);
+    `);
+
+    // Non-destructive one-time migration of legacy global coins into per-group state
+    const migratedFlag = this.db
+      .prepare("SELECT value FROM bot_settings WHERE key = 'gacha_group_state_migrated'")
+      .get() as { value: string } | undefined;
+    if (!migratedFlag) {
+      const legacyStates = this.db
+        .prepare('SELECT user_phone, rolls_left, last_roll_reset, last_claim_at, coins FROM user_gacha_state WHERE coins > 0')
+        .all() as Array<{
+        user_phone: string;
+        rolls_left: number;
+        last_roll_reset: number;
+        last_claim_at: number;
+        coins: number;
+      }>;
+      for (const ls of legacyStates) {
+        const groups = this.db
+          .prepare("SELECT DISTINCT chat_id FROM user_cards WHERE user_phone = ? AND chat_id LIKE '%@g.us'")
+          .all(ls.user_phone) as Array<{ chat_id: string }>;
+        for (const g of groups) {
+          this.db
+            .prepare(
+              `INSERT INTO group_gacha_state (chat_id, user_phone, rolls_left, last_roll_reset, last_claim_at, coins)
+               VALUES (?, ?, ?, ?, ?, ?)
+               ON CONFLICT(chat_id, user_phone) DO NOTHING`,
+            )
+            .run(g.chat_id, ls.user_phone, Math.min(3, ls.rolls_left), ls.last_roll_reset, ls.last_claim_at, ls.coins);
+        }
+      }
+      this.db
+        .prepare(
+          `INSERT INTO bot_settings (key, value, updated_at)
+           VALUES ('gacha_group_state_migrated', '1', ?)
+           ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = excluded.updated_at`,
+        )
+        .run(Date.now());
+    }
   }
 
   // --- Authorized chats ---
@@ -799,7 +895,166 @@ export class BotDatabase {
     return Number(result.changes);
   }
 
-  // --- Gacha collectible cards (Jikan cache, inventory, atomic claims/sales/trades) ---
+  // --- Group style & per-member long-term learning memory ---
+
+  recordGroupStyleTerms(chatId: string, terms: string[], now = Date.now()): void {
+    if (terms.length === 0) return;
+    const upsert = this.db.prepare(`
+      INSERT INTO group_style_memory (chat_id, phrase, count, last_seen_at)
+      VALUES (?, ?, 1, ?)
+      ON CONFLICT(chat_id, phrase) DO UPDATE SET
+        count = group_style_memory.count + 1,
+        last_seen_at = excluded.last_seen_at
+    `);
+    for (const term of terms) {
+      const clean = term.trim().toLowerCase().slice(0, 32);
+      if (clean.length >= 2) {
+        upsert.run(chatId, clean, now);
+      }
+    }
+    // Bounded memory consolidation: keep top 80 most frequent/recent terms per chat
+    this.db
+      .prepare(
+        `DELETE FROM group_style_memory
+         WHERE chat_id = ?
+           AND phrase NOT IN (
+             SELECT phrase FROM group_style_memory
+             WHERE chat_id = ?
+             ORDER BY count DESC, last_seen_at DESC
+             LIMIT 80
+           )`,
+      )
+      .run(chatId, chatId);
+  }
+
+  getTopGroupStyleTerms(chatId: string, minCount = 2, limit = 10): GroupStyleTermRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT phrase, count, last_seen_at
+         FROM group_style_memory
+         WHERE chat_id = ? AND count >= ?
+         ORDER BY count DESC, last_seen_at DESC
+         LIMIT ?`,
+      )
+      .all(chatId, minCount, limit) as Array<{
+      phrase: string;
+      count: number;
+      last_seen_at: number;
+    }>;
+    return rows.map((r) => ({
+      phrase: r.phrase,
+      count: r.count,
+      lastSeenAt: r.last_seen_at,
+    }));
+  }
+
+  upsertUserMemoryFact(
+    chatId: string,
+    userId: string,
+    username: string,
+    fact: string,
+    now = Date.now(),
+  ): void {
+    const canonical = normalizeCanonicalUserId(userId);
+    const cleanFact = fact.trim().slice(0, 90);
+    if (!cleanFact) return;
+
+    this.db
+      .prepare(
+        `INSERT INTO user_memory_facts (chat_id, user_id, username, fact, updated_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(chat_id, user_id, fact) DO UPDATE SET
+           username = excluded.username,
+           updated_at = excluded.updated_at`,
+      )
+      .run(chatId, canonical, username.slice(0, 32), cleanFact, now);
+
+    // Consolidate: keep newest 8 facts per user per chat
+    this.db
+      .prepare(
+        `DELETE FROM user_memory_facts
+         WHERE chat_id = ? AND user_id = ?
+           AND id NOT IN (
+             SELECT id FROM user_memory_facts
+             WHERE chat_id = ? AND user_id = ?
+             ORDER BY updated_at DESC, id DESC
+             LIMIT 8
+           )`,
+      )
+      .run(chatId, canonical, chatId, canonical);
+  }
+
+  getChatMemoryFacts(
+    chatId: string,
+    priorityUserId?: string,
+    limit = 10,
+  ): UserMemoryFactRecord[] {
+    const results: UserMemoryFactRecord[] = [];
+    const seenIds = new Set<number>();
+
+    if (priorityUserId) {
+      const canonical = normalizeCanonicalUserId(priorityUserId);
+      const priorityRows = this.db
+        .prepare(
+          `SELECT id, user_id, username, fact, updated_at
+           FROM user_memory_facts
+           WHERE chat_id = ? AND user_id = ?
+           ORDER BY updated_at DESC, id DESC
+           LIMIT ?`,
+        )
+        .all(chatId, canonical, Math.min(5, limit)) as Array<{
+        id: number;
+        user_id: string;
+        username: string;
+        fact: string;
+        updated_at: number;
+      }>;
+      for (const r of priorityRows) {
+        seenIds.add(r.id);
+        results.push({
+          userId: r.user_id,
+          username: r.username,
+          fact: r.fact,
+          updatedAt: r.updated_at,
+        });
+      }
+    }
+
+    if (results.length < limit) {
+      const remaining = limit - results.length;
+      const otherRows = this.db
+        .prepare(
+          `SELECT id, user_id, username, fact, updated_at
+           FROM user_memory_facts
+           WHERE chat_id = ?
+           ORDER BY updated_at DESC, id DESC
+           LIMIT ?`,
+        )
+        .all(chatId, limit + 5) as Array<{
+        id: number;
+        user_id: string;
+        username: string;
+        fact: string;
+        updated_at: number;
+      }>;
+      for (const r of otherRows) {
+        if (seenIds.has(r.id)) continue;
+        results.push({
+          userId: r.user_id,
+          username: r.username,
+          fact: r.fact,
+          updatedAt: r.updated_at,
+        });
+        if (results.length >= limit || results.length - seenIds.size >= remaining) {
+          break;
+        }
+      }
+    }
+
+    return results;
+  }
+
+  // --- Gacha collectible cards (strictly per-group, unique per group, atomic claims/sales/trades) ---
 
   upsertGachaCardCache(card: GachaCardCacheRecord): void {
     const stmt = this.db.prepare(`
@@ -880,13 +1135,32 @@ export class BotDatabase {
     return Number(row?.cnt ?? 0);
   }
 
-  getRandomCachedGachaCard(): GachaCardCacheRecord | null {
+  getOwnedMalIdsInChat(chatId: string): Set<number> {
+    const rows = this.db
+      .prepare('SELECT mal_id FROM user_cards WHERE chat_id = ?')
+      .all(chatId) as Array<{ mal_id: number }>;
+    return new Set(rows.map((r) => r.mal_id));
+  }
+
+  isCardOwnedInChat(chatId: string, malId: number): boolean {
+    const row = this.db
+      .prepare('SELECT 1 FROM user_cards WHERE chat_id = ? AND mal_id = ?')
+      .get(chatId, malId);
+    return row !== undefined;
+  }
+
+  getRandomUnownedCachedGachaCard(chatId: string): GachaCardCacheRecord | null {
     const row = this.db
       .prepare(
-        `SELECT mal_id, name, anime_title, image_url, favorites, rarity, value, cached_at
-         FROM gacha_cards_cache ORDER BY RANDOM() LIMIT 1`,
+        `SELECT c.mal_id, c.name, c.anime_title, c.image_url, c.favorites, c.rarity, c.value, c.cached_at
+         FROM gacha_cards_cache c
+         WHERE NOT EXISTS (
+           SELECT 1 FROM user_cards uc WHERE uc.chat_id = ? AND uc.mal_id = c.mal_id
+         )
+         ORDER BY RANDOM()
+         LIMIT 1`,
       )
-      .get() as
+      .get(chatId) as
       | {
           mal_id: number;
           name: string;
@@ -911,15 +1185,16 @@ export class BotDatabase {
     };
   }
 
-  getUserGachaState(userPhone: string, maxRolls = 3): UserGachaStateRecord {
+  getUserGachaState(chatId: string, userPhone: string, maxRolls = 3): UserGachaStateRecord {
     const canonical = normalizeCanonicalUserId(userPhone);
     const row = this.db
       .prepare(
-        `SELECT user_phone, rolls_left, last_roll_reset, last_claim_at, coins
-         FROM user_gacha_state WHERE user_phone = ?`,
+        `SELECT chat_id, user_phone, rolls_left, last_roll_reset, last_claim_at, coins
+         FROM group_gacha_state WHERE chat_id = ? AND user_phone = ?`,
       )
-      .get(canonical) as
+      .get(chatId, canonical) as
       | {
+          chat_id: string;
           user_phone: string;
           rolls_left: number;
           last_roll_reset: number;
@@ -929,6 +1204,7 @@ export class BotDatabase {
       | undefined;
     if (!row) {
       return {
+        chatId,
         userPhone: canonical,
         rollsLeft: maxRolls,
         lastRollReset: 0,
@@ -937,6 +1213,7 @@ export class BotDatabase {
       };
     }
     return {
+      chatId: row.chat_id,
       userPhone: row.user_phone,
       rollsLeft: row.rolls_left,
       lastRollReset: row.last_roll_reset,
@@ -946,6 +1223,7 @@ export class BotDatabase {
   }
 
   consumeGachaRollAtomically(
+    chatId: string,
     userPhone: string,
     maxRolls: number,
     windowMs: number,
@@ -954,7 +1232,7 @@ export class BotDatabase {
     const canonical = normalizeCanonicalUserId(userPhone);
     this.db.exec('BEGIN IMMEDIATE;');
     try {
-      const state = this.getUserGachaState(canonical, maxRolls);
+      const state = this.getUserGachaState(chatId, canonical, maxRolls);
       let rollsLeft = Math.min(state.rollsLeft, maxRolls);
       let lastRollReset = state.lastRollReset;
 
@@ -972,13 +1250,13 @@ export class BotDatabase {
       rollsLeft -= 1;
       this.db
         .prepare(
-          `INSERT INTO user_gacha_state (user_phone, rolls_left, last_roll_reset, last_claim_at, coins)
-           VALUES (?, ?, ?, ?, ?)
-           ON CONFLICT(user_phone) DO UPDATE SET
+          `INSERT INTO group_gacha_state (chat_id, user_phone, rolls_left, last_roll_reset, last_claim_at, coins)
+           VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT(chat_id, user_phone) DO UPDATE SET
              rolls_left = excluded.rolls_left,
              last_roll_reset = excluded.last_roll_reset`,
         )
-        .run(canonical, rollsLeft, lastRollReset, state.lastClaimAt, state.coins);
+        .run(chatId, canonical, rollsLeft, lastRollReset, state.lastClaimAt, state.coins);
 
       this.db.exec('COMMIT;');
       return { ok: true, rollsLeft, nextResetInMs };
@@ -988,15 +1266,15 @@ export class BotDatabase {
     }
   }
 
-  refundGachaRoll(userPhone: string, maxRolls: number): void {
+  refundGachaRoll(chatId: string, userPhone: string, maxRolls: number): void {
     const canonical = normalizeCanonicalUserId(userPhone);
     this.db
       .prepare(
-        `UPDATE user_gacha_state
+        `UPDATE group_gacha_state
          SET rolls_left = MIN(?, rolls_left + 1)
-         WHERE user_phone = ?`,
+         WHERE chat_id = ? AND user_phone = ?`,
       )
-      .run(maxRolls, canonical);
+      .run(maxRolls, chatId, canonical);
   }
 
   claimGachaCardAtomically(params: {
@@ -1017,7 +1295,13 @@ export class BotDatabase {
         return { status: 'already_claimed' };
       }
 
-      const state = this.getUserGachaState(canonical, params.maxRolls);
+      // Enforce no-repeat rule per group atomically
+      if (this.isCardOwnedInChat(params.chatId, params.malId)) {
+        this.db.exec('COMMIT;');
+        return { status: 'already_owned_in_group' };
+      }
+
+      const state = this.getUserGachaState(params.chatId, canonical, params.maxRolls);
       if (state.lastClaimAt > 0 && params.now - state.lastClaimAt < params.claimCooldownMs) {
         const retryAfterMs = params.claimCooldownMs - (params.now - state.lastClaimAt);
         this.db.exec('COMMIT;');
@@ -1033,12 +1317,19 @@ export class BotDatabase {
 
       this.db
         .prepare(
-          `INSERT INTO user_gacha_state (user_phone, rolls_left, last_roll_reset, last_claim_at, coins)
-           VALUES (?, ?, ?, ?, ?)
-           ON CONFLICT(user_phone) DO UPDATE SET
+          `INSERT INTO group_gacha_state (chat_id, user_phone, rolls_left, last_roll_reset, last_claim_at, coins)
+           VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT(chat_id, user_phone) DO UPDATE SET
              last_claim_at = excluded.last_claim_at`,
         )
-        .run(canonical, state.rollsLeft, state.lastRollReset, params.now, state.coins);
+        .run(
+          params.chatId,
+          canonical,
+          state.rollsLeft,
+          state.lastRollReset,
+          params.now,
+          state.coins,
+        );
 
       params.markDropClaimed();
       this.db.exec('COMMIT;');
@@ -1053,7 +1344,7 @@ export class BotDatabase {
     }
   }
 
-  listUserCards(userPhone: string): UserCardRecord[] {
+  listUserCards(chatId: string, userPhone: string): UserCardRecord[] {
     const canonical = normalizeCanonicalUserId(userPhone);
     const rows = this.db
       .prepare(
@@ -1061,10 +1352,10 @@ export class BotDatabase {
                 c.name, c.anime_title, c.image_url, c.favorites, c.rarity, c.value
          FROM user_cards uc
          INNER JOIN gacha_cards_cache c ON c.mal_id = uc.mal_id
-         WHERE uc.user_phone = ?
+         WHERE uc.chat_id = ? AND uc.user_phone = ?
          ORDER BY uc.obtained_at ASC, uc.id ASC`,
       )
-      .all(canonical) as Array<{
+      .all(chatId, canonical) as Array<{
       id: number;
       user_phone: string;
       mal_id: number;
@@ -1093,7 +1384,12 @@ export class BotDatabase {
     }));
   }
 
-  sellUserCardAtomically(userPhone: string, cardId: number, maxRolls = 3): AtomicSellResult {
+  sellUserCardAtomically(
+    chatId: string,
+    userPhone: string,
+    cardId: number,
+    maxRolls = 3,
+  ): AtomicSellResult {
     const canonical = normalizeCanonicalUserId(userPhone);
     this.db.exec('BEGIN IMMEDIATE;');
     try {
@@ -1103,9 +1399,9 @@ export class BotDatabase {
                   c.name, c.anime_title, c.image_url, c.favorites, c.rarity, c.value
            FROM user_cards uc
            INNER JOIN gacha_cards_cache c ON c.mal_id = uc.mal_id
-           WHERE uc.id = ? AND uc.user_phone = ?`,
+           WHERE uc.id = ? AND uc.chat_id = ? AND uc.user_phone = ?`,
         )
-        .get(cardId, canonical) as
+        .get(cardId, chatId, canonical) as
         | {
             id: number;
             user_phone: string;
@@ -1126,18 +1422,20 @@ export class BotDatabase {
         return { status: 'not_found' };
       }
 
-      this.db.prepare('DELETE FROM user_cards WHERE id = ? AND user_phone = ?').run(cardId, canonical);
+      this.db
+        .prepare('DELETE FROM user_cards WHERE id = ? AND chat_id = ? AND user_phone = ?')
+        .run(cardId, chatId, canonical);
 
-      const state = this.getUserGachaState(canonical, maxRolls);
+      const state = this.getUserGachaState(chatId, canonical, maxRolls);
       const newCoins = state.coins + row.value;
       this.db
         .prepare(
-          `INSERT INTO user_gacha_state (user_phone, rolls_left, last_roll_reset, last_claim_at, coins)
-           VALUES (?, ?, ?, ?, ?)
-           ON CONFLICT(user_phone) DO UPDATE SET
+          `INSERT INTO group_gacha_state (chat_id, user_phone, rolls_left, last_roll_reset, last_claim_at, coins)
+           VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT(chat_id, user_phone) DO UPDATE SET
              coins = excluded.coins`,
         )
-        .run(canonical, state.rollsLeft, state.lastRollReset, state.lastClaimAt, newCoins);
+        .run(chatId, canonical, state.rollsLeft, state.lastRollReset, state.lastClaimAt, newCoins);
 
       this.db.exec('COMMIT;');
       return {
@@ -1164,6 +1462,7 @@ export class BotDatabase {
   }
 
   swapUserCardsAtomically(
+    chatId: string,
     userPhoneA: string,
     cardIdA: number,
     userPhoneB: string,
@@ -1174,19 +1473,23 @@ export class BotDatabase {
     this.db.exec('BEGIN IMMEDIATE;');
     try {
       const ownA = this.db
-        .prepare('SELECT 1 FROM user_cards WHERE id = ? AND user_phone = ?')
-        .get(cardIdA, canonicalA);
+        .prepare('SELECT 1 FROM user_cards WHERE id = ? AND chat_id = ? AND user_phone = ?')
+        .get(cardIdA, chatId, canonicalA);
       const ownB = this.db
-        .prepare('SELECT 1 FROM user_cards WHERE id = ? AND user_phone = ?')
-        .get(cardIdB, canonicalB);
+        .prepare('SELECT 1 FROM user_cards WHERE id = ? AND chat_id = ? AND user_phone = ?')
+        .get(cardIdB, chatId, canonicalB);
 
       if (!ownA || !ownB) {
         this.db.exec('COMMIT;');
         return { status: 'invalid_ownership' };
       }
 
-      this.db.prepare('UPDATE user_cards SET user_phone = ? WHERE id = ?').run(canonicalB, cardIdA);
-      this.db.prepare('UPDATE user_cards SET user_phone = ? WHERE id = ?').run(canonicalA, cardIdB);
+      this.db
+        .prepare('UPDATE user_cards SET user_phone = ? WHERE id = ? AND chat_id = ?')
+        .run(canonicalB, cardIdA, chatId);
+      this.db
+        .prepare('UPDATE user_cards SET user_phone = ? WHERE id = ? AND chat_id = ?')
+        .run(canonicalA, cardIdB, chatId);
       this.db.exec('COMMIT;');
       return { status: 'traded' };
     } catch (err) {
@@ -1196,6 +1499,7 @@ export class BotDatabase {
   }
 
   buyUserCardAtomically(
+    chatId: string,
     sellerPhone: string,
     buyerPhone: string,
     cardId: number,
@@ -1207,30 +1511,31 @@ export class BotDatabase {
     this.db.exec('BEGIN IMMEDIATE;');
     try {
       const owned = this.db
-        .prepare('SELECT 1 FROM user_cards WHERE id = ? AND user_phone = ?')
-        .get(cardId, canonicalSeller);
+        .prepare('SELECT 1 FROM user_cards WHERE id = ? AND chat_id = ? AND user_phone = ?')
+        .get(cardId, chatId, canonicalSeller);
       if (!owned) {
         this.db.exec('COMMIT;');
         return { status: 'invalid_ownership' };
       }
 
-      const buyerState = this.getUserGachaState(canonicalBuyer, maxRolls);
+      const buyerState = this.getUserGachaState(chatId, canonicalBuyer, maxRolls);
       if (buyerState.coins < price) {
         this.db.exec('COMMIT;');
         return { status: 'insufficient_coins', buyerCoins: buyerState.coins };
       }
 
-      const sellerState = this.getUserGachaState(canonicalSeller, maxRolls);
+      const sellerState = this.getUserGachaState(chatId, canonicalSeller, maxRolls);
       const buyerNewCoins = buyerState.coins - price;
       const sellerNewCoins = sellerState.coins + price;
 
       this.db
         .prepare(
-          `INSERT INTO user_gacha_state (user_phone, rolls_left, last_roll_reset, last_claim_at, coins)
-           VALUES (?, ?, ?, ?, ?)
-           ON CONFLICT(user_phone) DO UPDATE SET coins = excluded.coins`,
+          `INSERT INTO group_gacha_state (chat_id, user_phone, rolls_left, last_roll_reset, last_claim_at, coins)
+           VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT(chat_id, user_phone) DO UPDATE SET coins = excluded.coins`,
         )
         .run(
+          chatId,
           canonicalBuyer,
           buyerState.rollsLeft,
           buyerState.lastRollReset,
@@ -1240,11 +1545,12 @@ export class BotDatabase {
 
       this.db
         .prepare(
-          `INSERT INTO user_gacha_state (user_phone, rolls_left, last_roll_reset, last_claim_at, coins)
-           VALUES (?, ?, ?, ?, ?)
-           ON CONFLICT(user_phone) DO UPDATE SET coins = excluded.coins`,
+          `INSERT INTO group_gacha_state (chat_id, user_phone, rolls_left, last_roll_reset, last_claim_at, coins)
+           VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT(chat_id, user_phone) DO UPDATE SET coins = excluded.coins`,
         )
         .run(
+          chatId,
           canonicalSeller,
           sellerState.rollsLeft,
           sellerState.lastRollReset,
@@ -1253,8 +1559,8 @@ export class BotDatabase {
         );
 
       this.db
-        .prepare('UPDATE user_cards SET user_phone = ? WHERE id = ? AND user_phone = ?')
-        .run(canonicalBuyer, cardId, canonicalSeller);
+        .prepare('UPDATE user_cards SET user_phone = ? WHERE id = ? AND chat_id = ? AND user_phone = ?')
+        .run(canonicalBuyer, cardId, chatId, canonicalSeller);
 
       this.db.exec('COMMIT;');
       return { status: 'completed', buyerNewCoins, sellerNewCoins };

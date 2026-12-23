@@ -60,6 +60,12 @@ describe('Command Parser', () => {
     });
     assert.deepEqual(parseCommand('.r'), { name: CommandName.Roll, args: '', raw: '.r' });
     assert.deepEqual(parseCommand('.c'), { name: CommandName.Claim, args: '', raw: '.c' });
+    assert.deepEqual(parseCommand('.cd'), { name: CommandName.Cooldown, args: '', raw: '.cd' });
+    assert.deepEqual(parseCommand('.cooldown'), {
+      name: CommandName.Cooldown,
+      args: '',
+      raw: '.cooldown',
+    });
     assert.deepEqual(parseCommand('.inv legendario'), {
       name: CommandName.Inventory,
       args: 'legendario',

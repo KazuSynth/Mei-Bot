@@ -1,0 +1,98 @@
+<svg xmlns="http://www.w3.org/2000/svg"
+     width="1200" height="440" viewBox="0 0 1200 440"
+     role="img" aria-labelledby="arch-title arch-desc">
+  <title id="arch-title">Arquitectura local y aislamiento en 3 capas de Mei-Bot</title>
+  <desc id="arch-desc">Diagrama de flujo de Mei-Bot: WhatsApp llega a Baileys dentro del sandbox aislado (bubblewrap o Termux sin Storage, node --permission y TempSandbox), conectando con SQLite local, el puente Python loopback para Gemini Web, AniList GraphQL y FFmpeg/yt-dlp.</desc>
+
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0B1020"/>
+      <stop offset="100%" stop-color="#10182E"/>
+    </linearGradient>
+    <marker id="arrowGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#25D366"/>
+    </marker>
+    <marker id="arrowCyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#38BDF8"/>
+    </marker>
+    <marker id="arrowPink" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#FF4D6D"/>
+    </marker>
+  </defs>
+
+  <!-- Canvas -->
+  <rect width="1200" height="440" rx="24" fill="url(#bgGrad)" stroke="#253254" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <g transform="translate(48 44)">
+    <text x="0" y="0" fill="#38BDF8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="16" font-weight="700" letter-spacing="1.4">ARQUITECTURA LOCAL · CERO ACCESO A TUS ARCHIVOS</text>
+    <text x="0" y="34" fill="#F4F7FF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="28" font-weight="700">Flujo aislado de extremo a extremo</text>
+  </g>
+
+  <!-- Node 1: WhatsApp -->
+  <g transform="translate(44 136)">
+    <rect width="206" height="196" rx="16" fill="#131B31" stroke="#25D366" stroke-width="1.8"/>
+    <circle cx="28" cy="34" r="6.5" fill="#25D366"/>
+    <text x="44" y="40" fill="#25D366" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="15.5" font-weight="700">ENTRADA</text>
+    <text x="20" y="80" fill="#F4F7FF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="22" font-weight="700">WhatsApp</text>
+    <text x="20" y="108" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="17.5">Cuenta secundaria</text>
+    <rect x="18" y="128" width="170" height="46" rx="10" fill="#0B1020" stroke="#253254" stroke-width="1"/>
+    <text x="103" y="157" text-anchor="middle" fill="#E2E8F0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="15.5">.start · .s · .r</text>
+  </g>
+
+  <!-- Arrow 1 -> 2 -->
+  <line x1="250" y1="234" x2="294" y2="234" stroke="#25D366" stroke-width="2.5" marker-end="url(#arrowGreen)"/>
+
+  <!-- Node 2: Sandboxed Mei-Bot Core -->
+  <g transform="translate(300 106)">
+    <rect width="452" height="284" rx="18" fill="#131B31" stroke="#FF4D6D" stroke-width="2" stroke-dasharray="7 5"/>
+    <rect x="16" y="14" width="420" height="34" rx="8" fill="#2A1626"/>
+    <text x="226" y="36" text-anchor="middle" fill="#FF7A93" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14.5" font-weight="700">SANDBOX · bwrap / Termux · node --permission</text>
+
+    <!-- Core box -->
+    <rect x="20" y="64" width="412" height="96" rx="12" fill="#0D1426" stroke="#253254" stroke-width="1.5"/>
+    <text x="38" y="96" fill="#F4F7FF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="22" font-weight="700">Mei-Bot Core (Node 22 + TS)</text>
+    <text x="38" y="124" fill="#CBD5E1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="17.5">Baileys · OTP .start · Anti-SSRF · .user</text>
+    <text x="38" y="148" fill="#64748B" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14">Lectura solo repo · escritura solo runtime/</text>
+
+    <!-- SQLite + TempSandbox sub-boxes -->
+    <rect x="20" y="176" width="198" height="92" rx="12" fill="#0D1426" stroke="#38BDF8" stroke-width="1.5"/>
+    <text x="38" y="208" fill="#38BDF8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="20" font-weight="700">node:sqlite</text>
+    <text x="38" y="234" fill="#CBD5E1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="17">Memoria de grupo</text>
+    <text x="38" y="256" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="17">Cartas y usuarios</text>
+
+    <rect x="234" y="176" width="198" height="92" rx="12" fill="#0D1426" stroke="#25D366" stroke-width="1.5"/>
+    <text x="252" y="208" fill="#25D366" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="20" font-weight="700">TempSandbox</text>
+    <text x="252" y="234" fill="#CBD5E1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="17">FFmpeg · yt-dlp</text>
+    <text x="252" y="256" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="17">Borrado efímero</text>
+  </g>
+
+  <!-- Right-side arrows -->
+  <path d="M 752 162 L 800 162" stroke="#38BDF8" stroke-width="2.5" fill="none" marker-end="url(#arrowCyan)"/>
+  <path d="M 752 252 L 800 252" stroke="#FF4D6D" stroke-width="2.5" fill="none" marker-end="url(#arrowPink)"/>
+  <path d="M 752 342 L 800 342" stroke="#25D366" stroke-width="2.5" fill="none" marker-end="url(#arrowGreen)"/>
+
+  <!-- Node 3A: Gemini Web Bridge -->
+  <g transform="translate(808 116)">
+    <rect width="348" height="82" rx="14" fill="#131B31" stroke="#38BDF8" stroke-width="1.6"/>
+    <text x="22" y="34" fill="#F4F7FF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="21" font-weight="700">Gemini Web Bridge</text>
+    <text x="22" y="62" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="15.5">127.0.0.1:8085 · Python puro</text>
+  </g>
+
+  <!-- Node 3B: AniList GraphQL -->
+  <g transform="translate(808 212)">
+    <rect width="348" height="82" rx="14" fill="#131B31" stroke="#FF4D6D" stroke-width="1.6"/>
+    <text x="22" y="34" fill="#F4F7FF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="21" font-weight="700">AniList GraphQL</text>
+    <text x="22" y="62" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="15.5">Cartas anime · Buffer en RAM</text>
+  </g>
+
+  <!-- Node 3C: Media Services -->
+  <g transform="translate(808 308)">
+    <rect width="348" height="82" rx="14" fill="#131B31" stroke="#25D366" stroke-width="1.6"/>
+    <text x="22" y="34" fill="#F4F7FF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="21" font-weight="700">Descargas y Stickers</text>
+    <text x="22" y="62" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="15.5">TikTok · X · YT · IG · WebP</text>
+  </g>
+
+  <!-- Footer bar -->
+  <text x="48" y="418" fill="#64748B" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="15">0 addons C++/Rust · 0 acceso a /home o /sdcard · 100% compatible con Arch Linux y Termux ARM64</text>
+</svg>

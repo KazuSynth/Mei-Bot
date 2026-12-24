@@ -52,6 +52,7 @@ describe('Command Parser', () => {
     });
     assert.deepEqual(parseCommand('.iaoff'), { name: CommandName.IaOff, args: '', raw: '.iaoff' });
     assert.deepEqual(parseCommand('.iaon'), { name: CommandName.IaOn, args: '', raw: '.iaon' });
+    assert.deepEqual(parseCommand('.nocd on'), { name: CommandName.NoCd, args: 'on', raw: '.nocd on' });
     assert.deepEqual(parseCommand('.ls'), { name: CommandName.Ls, args: '', raw: '.ls' });
     assert.deepEqual(parseCommand('.user Kazu'), {
       name: CommandName.User,

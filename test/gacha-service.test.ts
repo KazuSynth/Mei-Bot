@@ -139,61 +139,67 @@ function createMockRouterMessage(
 }
 
 describe('Anime Gacha Card Collectible System', () => {
-  it('calculates rarity, emoji, and coin value accurately from AniList favorites', () => {
+  it('calculates community-calibrated rarity, emoji, coin value, and mega-community visibility boost from AniList', () => {
     assert.deepEqual(calculateRarityFromFavorites(0), {
       key: GachaRarity.Comun,
       label: 'Común',
       emoji: '⚪',
       value: 50,
     });
-    assert.deepEqual(calculateRarityFromFavorites(399), {
+    assert.deepEqual(calculateRarityFromFavorites(599), {
       key: GachaRarity.Comun,
       label: 'Común',
       emoji: '⚪',
       value: 50,
     });
-    assert.deepEqual(calculateRarityFromFavorites(400), {
+    assert.deepEqual(calculateRarityFromFavorites(600), {
       key: GachaRarity.Raro,
       label: 'Raro',
       emoji: '🔵',
       value: 150,
     });
-    assert.deepEqual(calculateRarityFromFavorites(1_999), {
+    assert.deepEqual(calculateRarityFromFavorites(1_799), {
       key: GachaRarity.Raro,
       label: 'Raro',
       emoji: '🔵',
       value: 150,
     });
-    assert.deepEqual(calculateRarityFromFavorites(2_000), {
+    assert.deepEqual(calculateRarityFromFavorites(1_800), {
       key: GachaRarity.Epico,
       label: 'Épico',
       emoji: '🟣',
       value: 400,
     });
-    assert.deepEqual(calculateRarityFromFavorites(7_999), {
+    assert.deepEqual(calculateRarityFromFavorites(4_999), {
       key: GachaRarity.Epico,
       label: 'Épico',
       emoji: '🟣',
       value: 400,
     });
-    assert.deepEqual(calculateRarityFromFavorites(8_000), {
+    assert.deepEqual(calculateRarityFromFavorites(5_000), {
       key: GachaRarity.Legendario,
       label: 'Legendario',
       emoji: '🟡',
       value: 1000,
     });
-    assert.deepEqual(calculateRarityFromFavorites(24_999), {
+    assert.deepEqual(calculateRarityFromFavorites(13_999), {
       key: GachaRarity.Legendario,
       label: 'Legendario',
       emoji: '🟡',
       value: 1000,
     });
-    assert.deepEqual(calculateRarityFromFavorites(25_000), {
+    assert.deepEqual(calculateRarityFromFavorites(14_000), {
       key: GachaRarity.Mitico,
       label: 'Mítico',
       emoji: '🔴',
       value: 2500,
     });
+
+    // Gentle +10% visibility boost for blockbuster franchises (>= 500k community on AniList)
+    assert.equal(calculateRarityFromFavorites(13_000, 600_000).key, GachaRarity.Mitico);
+    assert.equal(calculateRarityFromFavorites(4_600, 550_000).key, GachaRarity.Legendario);
+    // Does not over-inflate mid-tier characters into Mythic
+    assert.equal(calculateRarityFromFavorites(8_000, 600_000).key, GachaRarity.Legendario);
 
     assert.equal(parseRarityFilter('común'), GachaRarity.Comun);
     assert.equal(parseRarityFilter('EPICO'), GachaRarity.Epico);
@@ -250,7 +256,10 @@ describe('Anime Gacha Card Collectible System', () => {
     );
   });
 
-  it('enforces 3 rolls / 15m limit, 1 claim / 15m cooldown, 15s roller protection, 2m expiry, no-repeat per group, and atomic concurrent claims', async () => {
+  it('enforces 3 rolls / 15m limit, 1 claim / 15m cooldown, 2m roller protection, 30m expiry, no-repeat per group, and atomic concurrent claims', async () => {
+    assert.equal(GACHA_ROLLER_PROTECTION_MS, 2 * 60 * 1000);
+    assert.equal(GACHA_DROP_EXPIRY_MS, 30 * 60 * 1000);
+
     const db = new BotDatabase(':memory:');
     let now = 1_700_000_000_000;
     let pickCounter = 0;

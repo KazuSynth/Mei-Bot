@@ -97,7 +97,7 @@ class GeminiWebPureClient:
     def _get_conn(self) -> http.client.HTTPSConnection:
         if self.conn is None:
             self.conn = http.client.HTTPSConnection(
-                GEMINI_HOST, timeout=40, context=self.ssl_ctx
+                GEMINI_HOST, timeout=35, context=self.ssl_ctx
             )
         return self.conn
 
@@ -516,20 +516,30 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
                 return
             except Exception as exc:
                 err_str = str(exc)
-                if any(code in err_str for code in ("HTTP_400", "HTTP_401", "HTTP_403")):
-                    try:
-                        client_instance.init_session()
-                        text, new_meta = client_instance.send_message(
-                            build_seeded_prompt(req_data), None
+                print(
+                    f"⚠️ Reintentando sesión Gemini Web tras error ({err_str})...",
+                    flush=True,
+                )
+                try:
+                    client_instance._reset_conn()
+                    client_instance.init_session()
+                    text, new_meta = client_instance.send_message(
+                        build_seeded_prompt(req_data), None
+                    )
+                    self._send_json(200, {"text": text, "metadata": new_meta})
+                    return
+                except Exception as retry_err:
+                    retry_str = str(retry_err)
+                    status_code = (
+                        401
+                        if any(
+                            code in retry_str
+                            for code in ("HTTP_400", "HTTP_401", "HTTP_403", "caducadas", "login")
                         )
-                        self._send_json(200, {"text": text, "metadata": new_meta})
-                        return
-                    except Exception as retry_err:
-                        self._send_json(
-                            401, {"detail": f"Cookies caducadas o rechazadas: {retry_err}"}
-                        )
-                        return
-                self._send_json(502, {"detail": err_str})
+                        else 502
+                    )
+                    self._send_json(status_code, {"detail": retry_str})
+                    return
 
 
 def main() -> None:

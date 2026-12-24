@@ -35,11 +35,12 @@ export const RARITY_TABLE: Record<GachaRarity, RarityInfo> = {
   mitico: { key: 'mitico', label: 'Mítico', emoji: '🔴', value: 2500 },
 };
 
+export const MEI_BOT_PLAYER_ID = 'mei_bot';
 export const GACHA_MAX_ROLLS = 3;
 export const GACHA_ROLL_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
 export const GACHA_CLAIM_COOLDOWN_MS = 15 * 60 * 1000; // 15 minutes
-export const GACHA_DROP_EXPIRY_MS = 2 * 60 * 1000; // 2 minutes
-export const GACHA_ROLLER_PROTECTION_MS = 15 * 1000; // 15 seconds
+export const GACHA_DROP_EXPIRY_MS = 30 * 60 * 1000; // 30 minutes
+export const GACHA_ROLLER_PROTECTION_MS = 2 * 60 * 1000; // 2 minutes
 export const GACHA_TRADE_EXPIRY_MS = 60 * 1000; // 60 seconds
 export const GACHA_SALE_EXPIRY_MS = 60 * 1000; // 60 seconds
 
@@ -54,32 +55,66 @@ export function getMaxPlayerSalePrice(baseValue: number): number {
 
 const ANILIST_GRAPHQL_URL = 'https://graphql.anilist.co';
 const ANILIST_MIN_INTERVAL_MS = 700; // <= ~85 req/min (comfortably under AniList's 90 req/min limit)
-const ANILIST_MAX_TOP_PAGE = 200; // Top 5,000 most popular anime/manga characters (25 per page)
 const ANILIST_TIMEOUT_MS = 8_000;
 const ANILIST_ID_OFFSET = 1_000_000_000; // Keeps IDs consistent with existing SQLite collections
 const IMAGE_TIMEOUT_MS = 10_000;
 const MAX_CARD_IMAGE_BYTES = 5 * 1024 * 1024; // 5 MB safety cap
-const CACHE_WARM_THRESHOLD = 150;
 const MAX_PENDING_DROPS = 500;
 const MAX_PENDING_TRADES = 200;
+
+interface WeightedGachaTier {
+  rarity: GachaRarity;
+  weight: number; // Cumulative / share out of 100
+  minPage: number; // Inclusive AniList Top page (25 chars/page)
+  maxPage: number; // Inclusive AniList Top page
+}
+
+/**
+ * Balanced weighted gacha pull table (attainable & hype, without handing out Mythics every roll):
+ * -  3% Mítico     (AniList pages 1–3,   ranks #1–75)
+ * -  9% Legendario (AniList pages 4–13,  ranks #76–325)
+ * - 23% Épico      (AniList pages 14–38, ranks #326–950)
+ * - 35% Raro       (AniList pages 39–95, ranks #951–2,375)
+ * - 30% Común      (AniList pages 96–180, ranks #2,376–4,500)
+ */
+export const GACHA_WEIGHTED_TIERS: readonly WeightedGachaTier[] = [
+  { rarity: GachaRarity.Mitico, weight: 3, minPage: 1, maxPage: 3 },
+  { rarity: GachaRarity.Legendario, weight: 9, minPage: 4, maxPage: 13 },
+  { rarity: GachaRarity.Epico, weight: 23, minPage: 14, maxPage: 38 },
+  { rarity: GachaRarity.Raro, weight: 35, minPage: 39, maxPage: 95 },
+  { rarity: GachaRarity.Comun, weight: 30, minPage: 96, maxPage: 180 },
+];
 
 const ALLOWED_ANILIST_API_HOSTS = new Set(['graphql.anilist.co']);
 const ALLOWED_CARD_IMAGE_HOSTS = new Set(['s4.anilist.co', 'cdn.myanimelist.net']);
 
 /**
- * Computes card rarity & coin value from AniList character favorites:
- * - Mítico     (🔴 2,500 🪙): 25,000+ favs (top icons like Gojo, Luffy, Levi, Killua, Lelouch)
- * - Legendario (🟡 1,000 🪙): 8,000 – 24,999 favs
- * - Épico      (🟣   400 🪙): 2,000 – 7,999 favs
- * - Raro       (🔵   150 🪙): 400 – 1,999 favs
- * - Común      (⚪    50 🪙): < 400 favs
+ * Computes card rarity & coin value calibrated to real anime/manga community rankings
+ * (AniList global character favourites + gentle +10% visibility boost for mega-franchises >= 500k):
+ * - Mítico     (🔴 2,500 🪙): 14,000+ community score (Top ~70 global icons: Gojo, Luffy, Denji, Levi, Jotaro, Senku, etc.)
+ * - Legendario (🟡 1,000 🪙): 5,000 – 13,999 (Top ~71–330 stars: Miku Nakano, Mikey, Alucard, Death the Kid, etc.)
+ * - Épico      (🟣   400 🪙): 1,800 – 4,999  (Top ~331–950 well-known favorites: Misaki, Ryuji, Tomie, etc.)
+ * - Raro       (🔵   150 🪙): 600 – 1,799    (Top ~951–2,350 recognizable characters)
+ * - Común      (⚪    50 🪙): < 600          (Ranks #2,351+)
  */
-export function calculateRarityFromFavorites(favorites: number): RarityInfo {
+export function calculateRarityFromFavorites(
+  favorites: number,
+  mediaPopularity?: number,
+): RarityInfo {
   const safeFavs = Number.isFinite(favorites) && favorites > 0 ? Math.floor(favorites) : 0;
-  if (safeFavs >= 25_000) return RARITY_TABLE.mitico;
-  if (safeFavs >= 8_000) return RARITY_TABLE.legendario;
-  if (safeFavs >= 2_000) return RARITY_TABLE.epico;
-  if (safeFavs >= 400) return RARITY_TABLE.raro;
+  const safeMediaPop =
+    typeof mediaPopularity === 'number' && Number.isFinite(mediaPopularity) && mediaPopularity > 0
+      ? Math.floor(mediaPopularity)
+      : 0;
+
+  // Gentle visibility boost only for blockbuster franchises (500k+ community on AniList)
+  const multiplier = safeMediaPop >= 500_000 ? 1.1 : 1;
+  const communityScore = Math.round(safeFavs * multiplier);
+
+  if (communityScore >= 14_000) return RARITY_TABLE.mitico;
+  if (communityScore >= 5_000) return RARITY_TABLE.legendario;
+  if (communityScore >= 1_800) return RARITY_TABLE.epico;
+  if (communityScore >= 600) return RARITY_TABLE.raro;
   return RARITY_TABLE.comun;
 }
 
@@ -154,7 +189,23 @@ interface AniListCharacterItem {
   name?: { full?: string };
   favourites?: number;
   image?: { large?: string };
-  media?: { nodes?: Array<{ title?: { romaji?: string; english?: string } }> };
+  media?: {
+    nodes?: Array<{
+      popularity?: number;
+      title?: { romaji?: string; english?: string };
+    }>;
+  };
+}
+
+export interface ActiveDropView {
+  messageId: string;
+  chatId: string;
+  card: GachaCardCacheRecord;
+  rollerPhone: string;
+  createdAt: number;
+  rollerProtectedUntil: number;
+  expiresAt: number;
+  isProtectedForClaimer: boolean;
 }
 
 interface PendingDrop {
@@ -217,6 +268,7 @@ export interface CooldownStatus {
   claimReady: boolean;
   claimRetryAfterMs: number;
   coins: number;
+  noCdMode: boolean;
 }
 
 export type ProposeTradeOutcome =
@@ -294,39 +346,72 @@ export class GachaService {
     this.apiMinIntervalMs = options.apiMinIntervalMs ?? ANILIST_MIN_INTERVAL_MS;
   }
 
+  isNoCdMode(): boolean {
+    return this.db.isGachaNoCdEnabled();
+  }
+
+  setNoCdMode(enabled: boolean): void {
+    this.db.setGachaNoCdEnabled(enabled, this.now());
+  }
+
   /**
    * Executes `.r` for a registered user inside a specific group:
-   * enforces 3 rolls / 15m per group, guarantees rolled characters are NOT already owned in this group,
+   * enforces 3 rolls / 15m per group (bypassed when admin No-CD test mode is ON),
+   * guarantees rolled characters are NOT already owned in this group,
    * downloads image strictly in memory (`Buffer`), and refunds on transient failure.
    */
-  async rollCard(chatId: string, userPhone: string): Promise<RollOutcome> {
+  async rollCard(
+    chatId: string,
+    userPhone: string,
+    excludeMalIds?: ReadonlySet<number>,
+  ): Promise<RollOutcome> {
     const canonicalPhone = normalizeCanonicalUserId(userPhone);
     const now = this.now();
     this.pruneExpiredState(now);
+    const noCd = this.isNoCdMode();
 
-    const rollSlot = this.db.consumeGachaRollAtomically(
-      chatId,
-      canonicalPhone,
-      GACHA_MAX_ROLLS,
-      GACHA_ROLL_WINDOW_MS,
-      now,
-    );
-    if (!rollSlot.ok) {
-      return { status: 'no_rolls', nextResetInMs: rollSlot.nextResetInMs };
+    let rollsLeft = GACHA_MAX_ROLLS;
+    let nextResetInMs = 0;
+
+    if (!noCd) {
+      const rollSlot = this.db.consumeGachaRollAtomically(
+        chatId,
+        canonicalPhone,
+        GACHA_MAX_ROLLS,
+        GACHA_ROLL_WINDOW_MS,
+        now,
+      );
+      if (!rollSlot.ok) {
+        return { status: 'no_rolls', nextResetInMs: rollSlot.nextResetInMs };
+      }
+      rollsLeft = rollSlot.rollsLeft;
+      nextResetInMs = rollSlot.nextResetInMs;
     }
 
     try {
-      const card = await this.pickRandomUnownedCharacterCard(chatId);
-      const imageBuffer = await this.downloadCardImage(card.imageUrl);
-      return {
-        status: 'rolled',
-        card,
-        imageBuffer,
-        rollsLeft: rollSlot.rollsLeft,
-        nextResetInMs: rollSlot.nextResetInMs,
-      };
+      const triedIds = new Set<number>(excludeMalIds ?? []);
+      let lastErr: unknown;
+      for (let imgAttempt = 0; imgAttempt < 2; imgAttempt += 1) {
+        const card = await this.pickRandomUnownedCharacterCard(chatId, triedIds);
+        triedIds.add(card.malId);
+        try {
+          const imageBuffer = await this.downloadCardImage(card.imageUrl);
+          return {
+            status: 'rolled',
+            card,
+            imageBuffer,
+            rollsLeft,
+            nextResetInMs,
+          };
+        } catch (imgErr) {
+          lastErr = imgErr;
+        }
+      }
+      throw lastErr;
     } catch (err) {
-      this.db.refundGachaRoll(chatId, canonicalPhone, GACHA_MAX_ROLLS);
+      if (!noCd) {
+        this.db.refundGachaRoll(chatId, canonicalPhone, GACHA_MAX_ROLLS);
+      }
       throw err;
     }
   }
@@ -335,6 +420,19 @@ export class GachaService {
     const canonical = normalizeCanonicalUserId(userPhone);
     const now = this.now();
     const state = this.db.getUserGachaState(chatId, canonical, GACHA_MAX_ROLLS);
+    const noCdMode = this.isNoCdMode();
+
+    if (noCdMode) {
+      return {
+        rollsLeft: GACHA_MAX_ROLLS,
+        maxRolls: GACHA_MAX_ROLLS,
+        rollResetInMs: 0,
+        claimReady: true,
+        claimRetryAfterMs: 0,
+        coins: state.coins,
+        noCdMode: true,
+      };
+    }
 
     let rollsLeft = Math.min(state.rollsLeft, GACHA_MAX_ROLLS);
     let rollResetInMs = 0;
@@ -359,6 +457,7 @@ export class GachaService {
       claimReady,
       claimRetryAfterMs,
       coins: state.coins,
+      noCdMode: false,
     };
   }
 
@@ -388,6 +487,64 @@ export class GachaService {
       if (!oldestKey) break;
       this.pendingDrops.delete(oldestKey);
     }
+  }
+
+  /**
+   * Lists all active (unclaimed, non-expired) drops in a group, newest first.
+   */
+  listActiveDropsInChat(chatId: string, forClaimerPhone?: string): ActiveDropView[] {
+    const now = this.now();
+    this.pruneExpiredState(now);
+    const canonicalClaimer = forClaimerPhone ? normalizeCanonicalUserId(forClaimerPhone) : null;
+    const result: ActiveDropView[] = [];
+    for (const drop of this.pendingDrops.values()) {
+      if (drop.chatId !== chatId || drop.claimed || now > drop.expiresAt) {
+        continue;
+      }
+      const isProtectedForClaimer = Boolean(
+        canonicalClaimer &&
+          now < drop.rollerProtectedUntil &&
+          canonicalClaimer !== drop.rollerPhone,
+      );
+      result.push({
+        messageId: drop.messageId,
+        chatId: drop.chatId,
+        card: drop.card,
+        rollerPhone: drop.rollerPhone,
+        createdAt: drop.createdAt,
+        rollerProtectedUntil: drop.rollerProtectedUntil,
+        expiresAt: drop.expiresAt,
+        isProtectedForClaimer,
+      });
+    }
+    return result.sort((a, b) => b.createdAt - a.createdAt);
+  }
+
+  /**
+   * Returns the newest unclaimed drop in `chatId` that `claimerPhone` can currently claim
+   * (either rolled by `claimerPhone` or already past the 2-minute roller protection).
+   */
+  getLatestClaimableDrop(chatId: string, claimerPhone: string): ActiveDropView | null {
+    const active = this.listActiveDropsInChat(chatId, claimerPhone);
+    return active.find((d) => !d.isProtectedForClaimer) ?? null;
+  }
+
+  getPendingTradeFor(chatId: string, acceptorPhone: string): PendingTradeProposal | null {
+    const now = this.now();
+    this.pruneExpiredState(now);
+    const key = `${chatId}:${normalizeCanonicalUserId(acceptorPhone)}`;
+    const trade = this.pendingTrades.get(key);
+    if (!trade || now > trade.expiresAt) return null;
+    return trade;
+  }
+
+  getPendingSaleFor(chatId: string, buyerPhone: string): PendingPlayerSale | null {
+    const now = this.now();
+    this.pruneExpiredState(now);
+    const key = `${chatId}:${normalizeCanonicalUserId(buyerPhone)}`;
+    const sale = this.pendingSales.get(key);
+    if (!sale || now > sale.expiresAt) return null;
+    return sale;
   }
 
   /**
@@ -427,7 +584,7 @@ export class GachaService {
       userPhone: canonicalClaimer,
       malId: drop.card.malId,
       chatId: params.chatId,
-      claimCooldownMs: GACHA_CLAIM_COOLDOWN_MS,
+      claimCooldownMs: this.isNoCdMode() ? 0 : GACHA_CLAIM_COOLDOWN_MS,
       maxRolls: GACHA_MAX_ROLLS,
       now,
       canClaimDrop: () => !drop.claimed && this.now() <= drop.expiresAt,
@@ -593,10 +750,20 @@ export class GachaService {
     return Boolean(trade && this.now() <= trade.expiresAt);
   }
 
+  declineTrade(chatId: string, acceptorPhone: string): boolean {
+    const canonical = normalizeCanonicalUserId(acceptorPhone);
+    return this.pendingTrades.delete(`${chatId}:${canonical}`);
+  }
+
   hasPendingSale(chatId: string, buyerPhone: string): boolean {
     const canonical = normalizeCanonicalUserId(buyerPhone);
     const sale = this.pendingSales.get(`${chatId}:${canonical}`);
     return Boolean(sale && this.now() <= sale.expiresAt);
+  }
+
+  declineCardSale(chatId: string, buyerPhone: string): boolean {
+    const canonical = normalizeCanonicalUserId(buyerPhone);
+    return this.pendingSales.delete(`${chatId}:${canonical}`);
   }
 
   proposeCardSale(params: {
@@ -765,28 +932,55 @@ export class GachaService {
     return buf;
   }
 
-  private async pickRandomUnownedCharacterCard(chatId: string): Promise<GachaCardCacheRecord> {
+  private pickWeightedTier(): WeightedGachaTier {
+    const roll = this.randomIntFn(0, 100);
+    let acc = 0;
+    for (const tier of GACHA_WEIGHTED_TIERS) {
+      acc += tier.weight;
+      if (roll < acc) {
+        return tier;
+      }
+    }
+    return GACHA_WEIGHTED_TIERS[2]!;
+  }
+
+  private async pickRandomUnownedCharacterCard(
+    chatId: string,
+    excludeMalIds?: ReadonlySet<number>,
+  ): Promise<GachaCardCacheRecord> {
     const ownedInGroup = this.db.getOwnedMalIdsInChat(chatId);
-    const cachedCount = this.db.countCachedGachaCards();
-    const shouldQueryRemote = cachedCount < CACHE_WARM_THRESHOLD || this.randomIntFn(0, 100) < 40;
+    if (excludeMalIds) {
+      for (const id of excludeMalIds) {
+        ownedInGroup.add(id);
+      }
+    }
+    const targetTier = this.pickWeightedTier();
+    const unownedInTierCache = this.db.countUnownedCachedGachaCardsByRarity(
+      chatId,
+      targetTier.rarity,
+    );
+    const shouldQueryRemote = unownedInTierCache < 8 || this.randomIntFn(0, 100) < 60;
 
     let selected: GachaCardCacheRecord | null = null;
 
     if (shouldQueryRemote) {
       for (let attempt = 0; attempt < 3 && !selected; attempt += 1) {
-        const page = this.randomIntFn(1, ANILIST_MAX_TOP_PAGE + 1);
+        const tier = attempt === 0 ? targetTier : this.pickWeightedTier();
+        const page = this.randomIntFn(tier.minPage, tier.maxPage + 1);
         try {
           const aniCards = await this.fetchAniListCharactersPage(page);
           if (aniCards.length > 0) {
             this.db.upsertGachaCardsBatch(aniCards);
             const unowned = aniCards.filter((c) => !ownedInGroup.has(c.malId));
             if (unowned.length > 0) {
-              selected = unowned[this.randomIntFn(0, unowned.length)] ?? null;
+              const matchingTier = unowned.filter((c) => c.rarity === tier.rarity);
+              const pool = matchingTier.length > 0 ? matchingTier : unowned;
+              selected = pool[this.randomIntFn(0, pool.length)] ?? null;
             }
           }
         } catch (err) {
           this.logger.warn(
-            { err: err instanceof Error ? err.message : 'unknown', cachedCount },
+            { err: err instanceof Error ? err.message : 'unknown', targetRarity: tier.rarity },
             'AniList GraphQL request failed; attempting SQLite unowned cache fallback',
           );
           break;
@@ -795,7 +989,18 @@ export class GachaService {
     }
 
     if (!selected) {
-      selected = this.db.getRandomUnownedCachedGachaCard(chatId);
+      for (let cacheTry = 0; cacheTry < 5; cacheTry += 1) {
+        const cand = this.db.getRandomUnownedCachedGachaCard(
+          chatId,
+          cacheTry === 0 ? targetTier.rarity : undefined,
+        );
+        if (!cand) break;
+        if (!excludeMalIds?.has(cand.malId)) {
+          selected = cand;
+          break;
+        }
+        selected = cand;
+      }
     }
 
     if (!selected) {
@@ -824,7 +1029,7 @@ export class GachaService {
           favourites
           image { large }
           media(perPage: 1, sort: POPULARITY_DESC) {
-            nodes { title { romaji english } }
+            nodes { popularity title { romaji english } }
           }
         }
       }
@@ -851,7 +1056,8 @@ export class GachaService {
         typeof item.favourites === 'number' && Number.isFinite(item.favourites)
           ? Math.max(0, Math.trunc(item.favourites))
           : 0;
-      const rarity = calculateRarityFromFavorites(favourites);
+      const mediaPop = item.media?.nodes?.[0]?.popularity;
+      const rarity = calculateRarityFromFavorites(favourites, mediaPop);
       const mediaTitle =
         item.media?.nodes?.[0]?.title?.romaji?.trim() ??
         item.media?.nodes?.[0]?.title?.english?.trim() ??

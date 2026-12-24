@@ -31,7 +31,7 @@ export interface GeminiWebAdapter {
   checkHealth(): Promise<GeminiWebHealth>;
 }
 
-const BRIDGE_REQUEST_TIMEOUT_MS = 60_000;
+const BRIDGE_REQUEST_TIMEOUT_MS = 90_000;
 const BRIDGE_HEALTH_TIMEOUT_MS = 3_000;
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 

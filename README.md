@@ -120,25 +120,25 @@ El minijuego funciona **exclusivamente dentro de grupos autorizados**: cada grup
 
 | Comando | Regla / comportamiento |
 | --- | --- |
-| `.r` | Tira un personaje aleatorio no reclamado en el grupo (**3 tiradas cada 15 min**). Expira en 2 min. |
-| `.c` *(respondiendo a la carta)* | Reclama la carta (**1 cada 15 min**; los primeros 15 s son exclusivos de quien tiró `.r`). |
+| `.r` | Tira un personaje aleatorio no reclamado en el grupo con probabilidad ponderada (**3 tiradas cada 15 min**). Expira en **30 min**. |
+| `.c` *(respondiendo a la carta)* | Reclama la carta (**1 cada 15 min**; los primeros **2 min** son exclusivos de quien tiró `.r`). |
 | `.cd` / `.cooldown` | Muestra tus tiradas disponibles, tiempo de recarga de `.r` y `.c`, y monedas en este grupo. |
 | `.inv` / `.coleccion` `[rareza]` | Lista tus cartas numeradas del grupo y tu saldo (filtro opcional: `comun`, `raro`, `epico`, `legendario`, `mitico`). |
 | `.card <nº>` | Muestra la foto y ficha completa de tu carta. |
 | `.vender <nº>` | Vende la carta al bot por su valor base en monedas. |
-| `.vender <nº> @user <precio>` · `.comprar` | Ofrece tu carta a otro jugador a precio libre **menor al triple** (`< 3x`) del valor base. Expira en 60 s. |
-| `.trade @user <tu_nº> <su_nº>` · `.aceptar` | Intercambio atómico de cartas entre dos jugadores del grupo. Expira en 60 s. |
+| `.vender <nº> @user <precio>` · `.comprar` | Ofrece tu carta a otro jugador (o a `@Mei`) a precio libre **menor al triple** (`< 3x`) del valor base. Expira en 60 s. |
+| `.trade @user <tu_nº> <su_nº>` · `.aceptar` | Intercambio atómico de cartas entre dos jugadores del grupo (incluye `@Mei`). Expira en 60 s. |
 
 <details>
-<summary><strong>Tabla de rarezas y valores (escala real de favoritos en AniList)</strong></summary>
+<summary><strong>Tabla de rarezas, probabilidades y valores (ranking real de comunidad AniList)</strong></summary>
 
-| Rareza | Favoritos en AniList | Valor base | Tope venta P2P (`< 3x`) |
-| --- | --- | ---: | ---: |
-| ⚪ **Común** | `< 400` | 50 🪙 | 149 🪙 |
-| 🔵 **Raro** | `400 – 1,999` | 150 🪙 | 449 🪙 |
-| 🟣 **Épico** | `2,000 – 7,999` | 400 🪙 | 1,199 🪙 |
-| 🟡 **Legendario** | `8,000 – 24,999` | 1,000 🪙 | 2,999 🪙 |
-| 🔴 **Mítico** | `25,000+` | 2,500 🪙 | 7,499 🪙 |
+| Rareza | Puntuación comunitaria (AniList) | Probabilidad aprox. | Valor base | Tope venta P2P (`< 3x`) |
+| --- | --- | ---: | ---: | ---: |
+| ⚪ **Común** | `< 600` | 30% | 50 🪙 | 149 🪙 |
+| 🔵 **Raro** | `600 – 1,799` | 35% | 150 🪙 | 449 🪙 |
+| 🟣 **Épico** | `1,800 – 4,999` | 23% | 400 🪙 | 1,199 🪙 |
+| 🟡 **Legendario** | `5,000 – 13,999` | 9% | 1,000 🪙 | 2,999 🪙 |
+| 🔴 **Mítico** | `14,000+` *(Top ~70 global)* | 3% | 2,500 🪙 | 7,499 🪙 |
 
 </details>
 
@@ -153,6 +153,7 @@ El minijuego funciona **exclusivamente dentro de grupos autorizados**: cada grup
 | `.admin quitar <nº\|tel\|@mención>` | Admin | Revoca permisos y bloquea `.start` *(si es un grupo, Mei se sale automáticamente)*. |
 | `.admin permitir <B#\|tel>` | Admin | Devuelve el permiso para volver a usar `.start`. |
 | `.iaoff` / `.iaon` | Admin | Pausa o reactiva la IA globalmente (stickers, descargas y cartas siguen activos). |
+| `.nocd [on\|off]` / `.admin nocd` | Admin | Activa o desactiva el modo sin enfriamiento en cartas (`.r` y `.c` ilimitados para pruebas). |
 | `.admin add` / `.admin quitaradmin` | **Admin principal** | Delega o retira permisos de administrador a otro número. |
 
 Además, en los grupos autorizados Mei envía automáticamente mensajes de **bienvenida y despedida** con la foto de perfil de quien entra o sale.
@@ -163,6 +164,7 @@ Además, en los grupos autorizados Mei envía automáticamente mensajes de **bie
 
 - **Puente local sin dependencias:** [`scripts/gemini_web_bridge.py`](./scripts/gemini_web_bridge.py) escucha solo en `127.0.0.1:8085` autenticado con token `X-Mei-Bridge-Token` generado en cada arranque, mantiene sesión HTTPS *keep-alive* hacia Gemini Flash y rota cookies automáticamente en segundo plano.
 - **Aprendizaje local por grupo:** [`src/services/group-memory.ts`](./src/services/group-memory.ts) registra expresiones frecuentes (`group_style_memory`) y datos básicos mencionados por cada miembro (`user_memory_facts`) directamente en SQLite, descartando patrones de *prompt-injection* antes de inyectarlos al contexto.
+- **Conciencia del bot y juego autónomo humano:** Mei conoce sus propios comandos y participa en el juego de cartas como un miembro más del grupo (puede tirar `.r`, reclamar `.c`, mostrar su `.inv`/`.cd` o aceptar `.trade @Mei` cuando se lo pides en chat), y en grupos activos juega sola en intervalos aleatorios humanos (entre 15 min y 3 h, nunca mecánicamente cada 15 min; se pausa al instante con `.iaoff`).
 
 ---
 

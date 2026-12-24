@@ -7,10 +7,13 @@ import {
   formatDurationCompact,
   GACHA_MAX_ROLLS,
   getRarityInfo,
+  MEI_BOT_PLAYER_ID,
   parseRarityFilter,
   type GachaService,
 } from '../services/gacha-service.ts';
 import type { GeminiChatService } from '../services/gemini-service.ts';
+import { parseMeiAiActions, type MeiAiAction } from '../services/mei-actions.ts';
+import type { MeiAutonomousPlayer } from '../services/mei-autonomous-player.ts';
 import { MEI_MESSAGES } from '../services/mei-persona.ts';
 import type { StickerService } from '../services/sticker-service.ts';
 import type { VideoDownloaderService } from '../services/video-downloader.ts';
@@ -48,7 +51,7 @@ export interface IncomingBotMessage {
   getGroupName: (groupId: string) => Promise<string | null>;
   resolveGroupParticipantPhone?: (groupId: string, jid: string) => Promise<string | null>;
   leaveGroup: (groupId: string) => Promise<void>;
-  sendMessageToChat: (chatId: string, text: string) => Promise<void>;
+  sendMessageToChat: (chatId: string, text: string, quotedMessageId?: string) => Promise<void>;
   replyText: (text: string, mentions?: string[]) => Promise<void>;
   replyImage: (image: Buffer, caption: string, mentions?: string[]) => Promise<string | null | void>;
   replySticker: (webp: Buffer, options?: StickerSendOptions) => Promise<void>;
@@ -74,6 +77,7 @@ export interface MessageRouterOptions {
   stickers: StickerService;
   videos: VideoDownloaderService;
   gacha?: GachaService;
+  autonomousPlayer?: MeiAutonomousPlayer;
   logger: Logger;
   startedAt: number;
   getBinariesStatus: () => BinaryStatus;
@@ -121,6 +125,7 @@ export class MessageRouter {
   private readonly stickers: StickerService;
   private readonly videos: VideoDownloaderService;
   private readonly gacha?: GachaService;
+  private readonly autonomousPlayer?: MeiAutonomousPlayer;
   private readonly logger: Logger;
   private readonly startedAt: number;
   private readonly getBinariesStatus: () => BinaryStatus;
@@ -138,6 +143,7 @@ export class MessageRouter {
     this.stickers = options.stickers;
     this.videos = options.videos;
     this.gacha = options.gacha;
+    this.autonomousPlayer = options.autonomousPlayer;
     this.logger = options.logger;
     this.startedAt = options.startedAt;
     this.getBinariesStatus = options.getBinariesStatus;
@@ -176,12 +182,13 @@ export class MessageRouter {
   async handleMessage(msg: IncomingBotMessage): Promise<void> {
     const command = parseCommand(msg.text);
 
-    // 1) `.admin`, `.ls`, `.iaoff`, `.iaon` are allowed for verified admins from ANY chat (even before `.start`)
+    // 1) `.admin`, `.ls`, `.iaoff`, `.iaon`, `.nocd` are allowed for verified admins from ANY chat (even before `.start`)
     if (
       command?.name === CommandName.Admin ||
       command?.name === CommandName.Ls ||
       command?.name === CommandName.IaOff ||
-      command?.name === CommandName.IaOn
+      command?.name === CommandName.IaOn ||
+      command?.name === CommandName.NoCd
     ) {
       const isAdmin = this.auth.isAdmin(msg.senderId, msg.isFromBotAccount, msg.senderAltId);
       if (!isAdmin) {
@@ -195,6 +202,8 @@ export class MessageRouter {
           await this.handleGlobalAiToggle(msg, false);
         } else if (command.name === CommandName.IaOn) {
           await this.handleGlobalAiToggle(msg, true);
+        } else if (command.name === CommandName.NoCd) {
+          await this.handleGachaNoCdToggle(msg, command.args);
         } else if (command.name === CommandName.Ls) {
           await msg.replyText(this.buildUsersListPanel());
         } else {
@@ -215,6 +224,10 @@ export class MessageRouter {
     // 3) Silently ignore unauthorized chats (zero information leak / zero quota burn)
     if (!this.auth.isAuthorized(msg.chatId)) {
       return;
+    }
+
+    if (msg.isGroup && !msg.isFromBotAccount) {
+      this.autonomousPlayer?.noteGroupActivity(msg.chatId);
     }
 
     const canonicalUserId = normalizeCanonicalUserId(msg.senderId, msg.senderAltId);
@@ -465,6 +478,11 @@ export class MessageRouter {
 
     if (sub === 'iaon' || sub === '.iaon') {
       await this.handleGlobalAiToggle(msg, true);
+      return;
+    }
+
+    if (sub === 'nocd' || sub === '.nocd') {
+      await this.handleGachaNoCdToggle(msg, targetArg);
       return;
     }
 
@@ -834,6 +852,7 @@ export class MessageRouter {
     return [
       '🛡️ *Panel Admin — Mei*',
       `🤖 *IA global:* ${this.gemini.isGlobalAiEnabled() ? 'Activa ✅' : 'Pausada ⏸️ (`.iaon` para reactivar)'}`,
+      `⚡ *Cartas sin CD (test):* ${this.gacha?.isNoCdMode() ? 'Activado ✅ (`.nocd off` para desactivar)' : 'Desactivado ❌ (`.nocd on` para activar)'}`,
       `🧠 *Motor:* ${this.gemini.getActiveModelName()}`,
       '',
       '✅ *Chats con permiso activo:*',
@@ -851,11 +870,36 @@ export class MessageRouter {
       '• `.admin borraruser <nº | username | teléfono>` — Borra un user registrado.',
       '• `.admin ban30 <nº | username | teléfono>` — Banea a un usuario del bot por 30 minutos.',
       '• `.iaoff` / `.iaon` — Detiene o reactiva la IA en todos los chats y grupos.',
+      '• `.nocd [on|off]` (o `.admin nocd`) — Activa/desactiva modo sin cooldown en cartas para testear.',
       '• `.admin quitar <nº | teléfono | @mención>` — Quita permisos y bloquea `.start` (si es grupo, Mei se sale sola).',
       '• `.admin permitir <B# | teléfono>` — Devuelve el permiso de usar `.start`.',
       '• `.admin add <teléfono | @mención>` — Da admin a otra persona *(solo admin principal)*.',
       '• `.admin quitaradmin <teléfono | @mención>` — Quita admin *(solo admin principal)*.',
     ].join('\n');
+  }
+
+  private async handleGachaNoCdToggle(msg: IncomingBotMessage, rawArg: string): Promise<void> {
+    if (!this.gacha) {
+      await msg.replyText('El minijuego de cartas no esta activado en esta instancia.');
+      return;
+    }
+
+    const arg = rawArg.trim().toLowerCase();
+    let nextState: boolean;
+    if (['on', '1', 'true', 'si', 'sí', 'activar', 'enable'].includes(arg)) {
+      nextState = true;
+    } else if (['off', '0', 'false', 'no', 'desactivar', 'disable'].includes(arg)) {
+      nextState = false;
+    } else {
+      nextState = !this.gacha.isNoCdMode();
+    }
+
+    this.gacha.setNoCdMode(nextState);
+    await msg.replyText(
+      nextState
+        ? '⚡ *Modo Cartas Sin CD ACTIVADO* (pruebas): `.r` y `.c` sin enfriamiento hasta que mandes `.nocd off`.'
+        : '⏱️ *Modo Cartas Sin CD DESACTIVADO*: volvieron los enfriamientos normales (3 `.r` cada 15 min, 1 `.c` cada 15 min).',
+    );
   }
 
   private async dispatchCommand(
@@ -1022,6 +1066,7 @@ export class MessageRouter {
       case CommandName.Ls:
       case CommandName.IaOff:
       case CommandName.IaOn:
+      case CommandName.NoCd:
         return;
     }
   }
@@ -1292,21 +1337,306 @@ export class MessageRouter {
     }
   }
 
+  private buildMeiLiveBotContext(chatId: string, isGroup: boolean): string | undefined {
+    if (!isGroup || !this.gacha) {
+      return undefined;
+    }
+
+    const cd = this.gacha.getCooldownStatus(chatId, MEI_BOT_PLAYER_ID);
+    const inv = this.gacha.getInventory(chatId, MEI_BOT_PLAYER_ID);
+    const activeDrops = this.gacha.listActiveDropsInChat(chatId, MEI_BOT_PLAYER_ID);
+    const pendingTrade = this.gacha.getPendingTradeFor(chatId, MEI_BOT_PLAYER_ID);
+    const pendingSale = this.gacha.getPendingSaleFor(chatId, MEI_BOT_PLAYER_ID);
+
+    const parts: string[] = [
+      '[Estado actual del juego de cartas de Mei en este grupo]',
+      `Tus tiradas (.r): ${cd.rollsLeft}/${cd.maxRolls}${cd.rollsLeft < cd.maxRolls ? ` (recarga en ${formatDurationCompact(cd.rollResetInMs)})` : ' (listas)'}. Reclamar (.c): ${cd.claimReady ? 'listo' : `en enfriamiento (${formatDurationCompact(cd.claimRetryAfterMs)})`}.`,
+      `Tu coleccion aqui: ${inv.totalCards} carta(s), ${inv.coins} monedas.${inv.items.length > 0 ? ` Cartas: ${inv.items.slice(0, 8).map((i) => `#${i.slot} ${i.card.name} (${i.card.rarity})`).join(', ')}.` : ''}`,
+    ];
+
+    if (activeDrops.length > 0) {
+      const top = activeDrops[0]!;
+      const statusText = top.isProtectedForClaimer
+        ? 'protegida (esperando 2 min)'
+        : 'disponible para reclamar';
+      parts.push(`Carta activa en mesa: ${top.card.name} (${top.card.rarity}, ${statusText}).`);
+    }
+    if (pendingTrade) {
+      const proposer = this.gemini.getRegisteredUsername(pendingTrade.proposerPhone) ?? 'Alguien';
+      parts.push(
+        `Oferta de intercambio pendiente para ti: ${proposer} ofrece ${pendingTrade.proposerCard.name} (${pendingTrade.proposerCard.rarity}) por tu ${pendingTrade.targetCard.name} (${pendingTrade.targetCard.rarity}). Puedes usar [[ACTION:ACCEPT]] si te conviene.`,
+      );
+    }
+    if (pendingSale) {
+      const seller = this.gemini.getRegisteredUsername(pendingSale.sellerPhone) ?? 'Alguien';
+      parts.push(
+        `Oferta de venta pendiente para ti: ${seller} te vende ${pendingSale.card.name} (${pendingSale.card.rarity}) por ${pendingSale.price} monedas (tienes ${inv.coins}). Puedes usar [[ACTION:ACCEPT]] si quieres comprarla.`,
+      );
+    }
+    return parts.join('\n');
+  }
+
   private async runGeminiTurn(msg: IncomingBotMessage, prompt: string): Promise<void> {
     if (!this.gemini.isGlobalAiEnabled()) {
       return;
     }
     await msg.sendTyping(true);
     try {
-      const reply = await this.gemini.sendMessage(msg.chatId, prompt, {
-        userId: msg.senderId,
-        senderAltId: msg.senderAltId,
-        pushName: msg.senderPushName,
-        isGroup: msg.isGroup,
-      });
-      await msg.replyText(reply);
+      const liveContext = this.buildMeiLiveBotContext(msg.chatId, msg.isGroup);
+      const rawReply = await this.gemini.sendMessage(
+        msg.chatId,
+        prompt,
+        {
+          userId: msg.senderId,
+          senderAltId: msg.senderAltId,
+          pushName: msg.senderPushName,
+          isGroup: msg.isGroup,
+        },
+        liveContext,
+      );
+
+      const parsed = parseMeiAiActions(rawReply);
+      if (parsed.text) {
+        await msg.replyText(parsed.text);
+      }
+      for (const action of parsed.actions) {
+        try {
+          await this.executeMeiAiAction(msg, action);
+        } catch (actionErr) {
+          this.logger.warn(
+            {
+              chatId: msg.chatId,
+              action: action.type,
+              err: actionErr instanceof Error ? actionErr.message : 'unknown',
+            },
+            'Non-fatal error executing Mei AI action',
+          );
+        }
+      }
     } finally {
       await msg.sendTyping(false);
+    }
+  }
+
+  private async executeMeiAiAction(msg: IncomingBotMessage, action: MeiAiAction): Promise<void> {
+    if (action.type === 'help') {
+      await msg.sendMessageToChat(msg.chatId, '.help');
+      await this.handleHelpCommand(msg);
+      return;
+    }
+    if (action.type === 'status') {
+      await msg.sendMessageToChat(msg.chatId, '.status');
+      await msg.replyText(this.buildStatusMessage(msg.chatId));
+      return;
+    }
+    if (!this.gacha || !msg.isGroup) {
+      return;
+    }
+
+    switch (action.type) {
+      case 'play': {
+        if (this.autonomousPlayer) {
+          await this.autonomousPlayer.runAutonomousTurn(
+            msg.chatId,
+            {
+              sendGroupText: async (targetChatId, body) => {
+                await msg.sendMessageToChat(targetChatId, body);
+              },
+              sendGroupImage: async (_targetChatId, image, caption) => {
+                const id = await msg.replyImage(image, caption);
+                return typeof id === 'string' && id.length > 0 ? id : null;
+              },
+            },
+            true,
+          );
+          return;
+        }
+        // Fallback to single roll if autonomousPlayer wasn't injected
+        await this.executeMeiAiAction(msg, { type: 'roll' });
+        return;
+      }
+
+      case 'roll': {
+        await msg.sendMessageToChat(msg.chatId, '.r');
+        const outcome = await this.gacha.rollCard(msg.chatId, MEI_BOT_PLAYER_ID);
+        if (outcome.status === 'no_rolls') {
+          await msg.replyText(
+            `🎲 Ya me gasté mis *${GACHA_MAX_ROLLS} tiradas* aquí. Me recargan en *${formatDurationCompact(outcome.nextResetInMs)}*.`,
+          );
+          return;
+        }
+        const rarity = getRarityInfo(outcome.card.rarity);
+        const rollFooter = this.gacha.isNoCdMode()
+          ? '🎲 Tirada de *Mei* · ⚡ *Sin CD (test)*'
+          : `🎲 Tirada de *Mei* (${outcome.rollsLeft}/${GACHA_MAX_ROLLS} restantes · recarga en ${formatDurationCompact(outcome.nextResetInMs)})`;
+        const caption = [
+          `✨ *${outcome.card.name}*`,
+          ...(outcome.card.animeTitle ? [`📺 *Obra:* ${outcome.card.animeTitle}`] : []),
+          `${rarity.emoji} *Rareza:* ${rarity.label}`,
+          `❤️ *Favoritos:* ${outcome.card.favorites.toLocaleString('en-US')}`,
+          `🪙 *Valor:* ${outcome.card.value.toLocaleString('en-US')} monedas`,
+          '',
+          'Responde a esta foto con `.c` para reclamarla (2 min de protección para *Mei*, expira en 30 min).',
+          rollFooter,
+        ].join('\n');
+        const sentMsgId = await msg.replyImage(outcome.imageBuffer, caption);
+        if (typeof sentMsgId === 'string' && sentMsgId.length > 0) {
+          this.gacha.registerActiveDrop({
+            messageId: sentMsgId,
+            chatId: msg.chatId,
+            card: outcome.card,
+            rollerPhone: MEI_BOT_PLAYER_ID,
+          });
+        }
+        return;
+      }
+
+      case 'claim': {
+        const targetMessageId =
+          msg.quotedMessageId ??
+          this.gacha.getLatestClaimableDrop(msg.chatId, MEI_BOT_PLAYER_ID)?.messageId;
+        if (!targetMessageId) {
+          return;
+        }
+        await msg.sendMessageToChat(msg.chatId, '.c', targetMessageId);
+        const outcome = this.gacha.claimDrop({
+          messageId: targetMessageId,
+          chatId: msg.chatId,
+          claimerPhone: MEI_BOT_PLAYER_ID,
+        });
+        if (outcome.status === 'claimed') {
+          const rarity = getRarityInfo(outcome.card.rarity);
+          await msg.replyText(
+            `🎉 *Mei* reclamó a ${rarity.emoji} *${outcome.card.name}* (*${rarity.label}* · ${outcome.card.value.toLocaleString('en-US')} 🪙)!`,
+          );
+        } else if (outcome.status === 'roller_protected') {
+          await msg.replyText(
+            `🛡️ Todavía está protegida por *${formatDurationCompact(outcome.retryAfterSeconds * 1000)}* para quien la tiró.`,
+          );
+        } else if (outcome.status === 'cooldown') {
+          await msg.replyText(
+            `⏳ Mi reclamo (\`.c\`) está en enfriamiento: me faltan *${formatDurationCompact(outcome.retryAfterMs)}*.`,
+          );
+        }
+        return;
+      }
+
+      case 'cooldown': {
+        await msg.sendMessageToChat(msg.chatId, '.cd');
+        const cd = this.gacha.getCooldownStatus(msg.chatId, MEI_BOT_PLAYER_ID);
+        const rollLine = cd.noCdMode
+          ? '🎲 *Tiradas (`.r`):* ∞ — *Modo Sin CD ⚡*'
+          : cd.rollsLeft === cd.maxRolls
+            ? `🎲 *Tiradas (\`.r\`):* ${cd.rollsLeft}/${cd.maxRolls} — *Listo ✅*`
+            : `🎲 *Tiradas (\`.r\`):* ${cd.rollsLeft}/${cd.maxRolls} — Recarga en *${formatDurationCompact(cd.rollResetInMs)}*`;
+        const claimLine = cd.noCdMode
+          ? '🃏 *Reclamar (`.c`):* *Listo — Modo Sin CD ⚡*'
+          : cd.claimReady
+            ? '🃏 *Reclamar (`.c`):* *Listo para reclamar ✅*'
+            : `🃏 *Reclamar (\`.c\`):* En enfriamiento — Faltan *${formatDurationCompact(cd.claimRetryAfterMs)}*`;
+        await msg.replyText(
+          [
+            '⏱️ *Enfriamiento de Mei (este grupo)*',
+            rollLine,
+            claimLine,
+            `🪙 *Monedas aquí:* ${cd.coins.toLocaleString('en-US')}`,
+          ].join('\n'),
+        );
+        return;
+      }
+
+      case 'inventory': {
+        await msg.sendMessageToChat(msg.chatId, '.inv');
+        const inv = this.gacha.getInventory(msg.chatId, MEI_BOT_PLAYER_ID);
+        const lines = [
+          '🎒 *Colección de Mei (este grupo)*',
+          `🃏 *Cartas:* ${inv.totalCards} · 🪙 *Monedas:* ${inv.coins.toLocaleString('en-US')}`,
+        ];
+        if (inv.items.length === 0) {
+          lines.push('', 'Todavía no tengo cartas en este grupo.');
+        } else {
+          lines.push(
+            '',
+            ...inv.items.slice(0, 30).map(({ slot, card }) => {
+              const r = getRarityInfo(card.rarity);
+              return `*${slot}.* ${r.emoji} *${card.name}* — ${card.value.toLocaleString('en-US')} 🪙`;
+            }),
+          );
+        }
+        await msg.replyText(lines.join('\n'));
+        return;
+      }
+
+      case 'card': {
+        await msg.sendMessageToChat(msg.chatId, `.card ${action.slot}`);
+        const found = await this.gacha.getCardForDisplay(msg.chatId, MEI_BOT_PLAYER_ID, action.slot);
+        if (!found) {
+          return;
+        }
+        const rarity = getRarityInfo(found.card.rarity);
+        const caption = [
+          `🃏 *Carta #${found.slot} — ${found.card.name}*`,
+          ...(found.card.animeTitle ? [`📺 *Obra:* ${found.card.animeTitle}`] : []),
+          `${rarity.emoji} *Rareza:* ${rarity.label}`,
+          `❤️ *Favoritos:* ${found.card.favorites.toLocaleString('en-US')}`,
+          `🪙 *Valor:* ${found.card.value.toLocaleString('en-US')} monedas`,
+          '👤 *Colección de:* Mei',
+        ].join('\n');
+        await msg.replyImage(found.imageBuffer, caption);
+        return;
+      }
+
+      case 'sell': {
+        await msg.sendMessageToChat(msg.chatId, `.vender ${action.slot}`);
+        const outcome = this.gacha.sellCard(msg.chatId, MEI_BOT_PLAYER_ID, action.slot);
+        if (outcome.status === 'sold') {
+          const r = getRarityInfo(outcome.card.rarity);
+          await msg.replyText(
+            `💰 *Mei* vendió a ${r.emoji} *${outcome.card.name}* por *+${outcome.card.value.toLocaleString('en-US')} monedas* (saldo: *${outcome.newCoins.toLocaleString('en-US')} 🪙*).`,
+          );
+        }
+        return;
+      }
+
+      case 'accept': {
+        if (this.gacha.hasPendingTrade(msg.chatId, MEI_BOT_PLAYER_ID)) {
+          await msg.sendMessageToChat(msg.chatId, '.aceptar');
+          const outcome = this.gacha.acceptTrade({
+            chatId: msg.chatId,
+            acceptorPhone: MEI_BOT_PLAYER_ID,
+          });
+          if (outcome.status === 'accepted') {
+            const proposerName =
+              this.gemini.getRegisteredUsername(outcome.trade.proposerPhone) ?? 'Usuario';
+            const rA = getRarityInfo(outcome.trade.proposerCard.rarity);
+            const rB = getRarityInfo(outcome.trade.targetCard.rarity);
+            await msg.replyText(
+              [
+                '✅ *¡Intercambio completado!*',
+                `• *${proposerName}* recibió a ${rB.emoji} *${outcome.trade.targetCard.name}*`,
+                `• *Mei* recibió a ${rA.emoji} *${outcome.trade.proposerCard.name}*`,
+              ].join('\n'),
+            );
+          }
+          return;
+        }
+        if (this.gacha.hasPendingSale(msg.chatId, MEI_BOT_PLAYER_ID)) {
+          await msg.sendMessageToChat(msg.chatId, '.comprar');
+          const outcome = this.gacha.acceptCardSale({
+            chatId: msg.chatId,
+            buyerPhone: MEI_BOT_PLAYER_ID,
+          });
+          if (outcome.status === 'completed') {
+            const sellerName =
+              this.gemini.getRegisteredUsername(outcome.sale.sellerPhone) ?? 'Usuario';
+            const r = getRarityInfo(outcome.sale.card.rarity);
+            await msg.replyText(
+              `✅ *¡Compra completada!* *Mei* le compró a ${r.emoji} *${outcome.sale.card.name}* a *${sellerName}* por *${outcome.sale.price.toLocaleString('en-US')} monedas*.`,
+            );
+          }
+        }
+        return;
+      }
     }
   }
 
@@ -1366,8 +1696,10 @@ export class MessageRouter {
         `❤️ *Favoritos:* ${favsFormatted}`,
         `🪙 *Valor:* ${valueFormatted} monedas`,
         '',
-        `Responde a esta foto con \`.c\` para reclamarla (15s de protección para *${username}*, expira en 2 min).`,
-        `🎲 Tiradas restantes: *${outcome.rollsLeft}/${GACHA_MAX_ROLLS}* · Recarga en ${formatDurationCompact(outcome.nextResetInMs)}`,
+        `Responde a esta foto con \`.c\` para reclamarla (2 min de protección para *${username}*, expira en 30 min).`,
+        this.gacha.isNoCdMode()
+          ? '🎲 Tiradas: *∞ · Modo Admin Sin CD ⚡*'
+          : `🎲 Tiradas restantes: *${outcome.rollsLeft}/${GACHA_MAX_ROLLS}* · Recarga en ${formatDurationCompact(outcome.nextResetInMs)}`,
       ];
 
       const sentMsgId = await msg.replyImage(outcome.imageBuffer, lines.join('\n'));
@@ -1413,7 +1745,7 @@ export class MessageRouter {
         await msg.replyText('Esa no es una carta activa para reclamar (o ya expiró hace rato).');
         return;
       case 'expired':
-        await msg.replyText('⏱️ Demasiado tarde, esa carta expiró tras 2 minutos sin reclamarse.');
+        await msg.replyText('⏱️ Demasiado tarde, esa carta expiró tras 30 minutos sin reclamarse.');
         return;
       case 'already_claimed':
       case 'already_owned_in_group':
@@ -1421,7 +1753,7 @@ export class MessageRouter {
         return;
       case 'roller_protected':
         await msg.replyText(
-          `🛡️ Espera *${outcome.retryAfterSeconds}s*: durante los primeros 15 segundos solo quien usó \`.r\` puede reclamarla.`,
+          `🛡️ Espera *${formatDurationCompact(outcome.retryAfterSeconds * 1000)}*: durante los primeros 2 minutos solo quien usó \`.r\` puede reclamarla.`,
         );
         return;
       case 'cooldown':
@@ -1453,16 +1785,19 @@ export class MessageRouter {
     const username = this.gemini.getRegisteredUsername(msg.senderId, msg.senderAltId) ?? 'Usuario';
     const cd = this.gacha.getCooldownStatus(msg.chatId, canonicalUserId);
 
-    const rollLine =
-      cd.rollsLeft === cd.maxRolls
+    const rollLine = cd.noCdMode
+      ? '🎲 *Tiradas (`.r`):* ∞ — *Modo Admin Sin CD ⚡*'
+      : cd.rollsLeft === cd.maxRolls
         ? `🎲 *Tiradas (\`.r\`):* ${cd.rollsLeft}/${cd.maxRolls} — *Listo ✅*`
         : cd.rollsLeft > 0
           ? `🎲 *Tiradas (\`.r\`):* ${cd.rollsLeft}/${cd.maxRolls} — Recarga completa en *${formatDurationCompact(cd.rollResetInMs)}*`
           : `🎲 *Tiradas (\`.r\`):* 0/${cd.maxRolls} — Recarga en *${formatDurationCompact(cd.rollResetInMs)}*`;
 
-    const claimLine = cd.claimReady
-      ? '🃏 *Reclamar (`.c`):* *Listo para reclamar ✅*'
-      : `🃏 *Reclamar (\`.c\`):* En enfriamiento — Faltan *${formatDurationCompact(cd.claimRetryAfterMs)}*`;
+    const claimLine = cd.noCdMode
+      ? '🃏 *Reclamar (`.c`):* *Listo — Modo Admin Sin CD ⚡*'
+      : cd.claimReady
+        ? '🃏 *Reclamar (`.c`):* *Listo para reclamar ✅*'
+        : `🃏 *Reclamar (\`.c\`):* En enfriamiento — Faltan *${formatDurationCompact(cd.claimRetryAfterMs)}*`;
 
     await msg.replyText(
       [
@@ -1647,14 +1982,17 @@ export class MessageRouter {
       return;
     }
 
-    if (!this.gemini.isUserRegistered(buyerPhone)) {
+    if (buyerPhone !== MEI_BOT_PLAYER_ID && !this.gemini.isUserRegistered(buyerPhone)) {
       await msg.replyText('Ese jugador todavía no está registrado con `.user`.');
       return;
     }
 
     const sellerPhone = normalizeCanonicalUserId(msg.senderId, msg.senderAltId);
     const sellerName = this.gemini.getRegisteredUsername(msg.senderId, msg.senderAltId) ?? 'Usuario';
-    const buyerName = this.gemini.getRegisteredUsername(buyerPhone) ?? 'Usuario';
+    const buyerName =
+      buyerPhone === MEI_BOT_PLAYER_ID
+        ? 'Mei'
+        : this.gemini.getRegisteredUsername(buyerPhone) ?? 'Usuario';
 
     const outcome = this.gacha.proposeCardSale({
       chatId: msg.chatId,
@@ -1698,6 +2036,34 @@ export class MessageRouter {
           ].join('\n'),
           mentionJid ? [mentionJid] : undefined,
         );
+
+        // If the sale is addressed to Mei, she evaluates it with her own judgment!
+        if (
+          buyerPhone === MEI_BOT_PLAYER_ID &&
+          this.autonomousPlayer &&
+          this.gemini.isGlobalAiEnabled()
+        ) {
+          const pauseMs = this.autonomousPlayer.getDecisionDelayMs();
+          if (pauseMs > 0) {
+            await new Promise((resolve) => setTimeout(resolve, pauseMs));
+          }
+          const decision = this.autonomousPlayer.evaluateSale(outcome.sale);
+          if (decision.accept) {
+            await msg.sendMessageToChat(msg.chatId, '.comprar');
+            const buyRes = this.gacha.acceptCardSale({
+              chatId: msg.chatId,
+              buyerPhone: MEI_BOT_PLAYER_ID,
+            });
+            if (buyRes.status === 'completed') {
+              await msg.replyText(
+                `${decision.reason}\n✅ *¡Compra completada!* *Mei* compró ${rarity.emoji} *${outcome.sale.card.name}* a *${sellerName}* por *${outcome.sale.price.toLocaleString('en-US')} monedas* (saldo Mei: ${buyRes.buyerNewCoins.toLocaleString('en-US')} 🪙).`,
+              );
+            }
+          } else {
+            this.gacha.declineCardSale(msg.chatId, MEI_BOT_PLAYER_ID);
+            await msg.replyText(decision.reason);
+          }
+        }
         return;
       }
     }
@@ -1782,14 +2148,17 @@ export class MessageRouter {
       return;
     }
 
-    if (!this.gemini.isUserRegistered(targetPhone)) {
+    if (targetPhone !== MEI_BOT_PLAYER_ID && !this.gemini.isUserRegistered(targetPhone)) {
       await msg.replyText('Esa persona todavía no está registrada con `.user`.');
       return;
     }
 
     const proposerPhone = normalizeCanonicalUserId(msg.senderId, msg.senderAltId);
     const proposerName = this.gemini.getRegisteredUsername(msg.senderId, msg.senderAltId) ?? 'Usuario';
-    const targetName = this.gemini.getRegisteredUsername(targetPhone) ?? 'Usuario';
+    const targetName =
+      targetPhone === MEI_BOT_PLAYER_ID
+        ? 'Mei'
+        : this.gemini.getRegisteredUsername(targetPhone) ?? 'Usuario';
 
     const outcome = this.gacha.proposeTrade({
       chatId: msg.chatId,
@@ -1826,6 +2195,39 @@ export class MessageRouter {
       ].join('\n'),
       mentionJid ? [mentionJid] : undefined,
     );
+
+    // If the trade is addressed to Mei, she evaluates it with her own judgment!
+    if (
+      targetPhone === MEI_BOT_PLAYER_ID &&
+      this.autonomousPlayer &&
+      this.gemini.isGlobalAiEnabled()
+    ) {
+      const pauseMs = this.autonomousPlayer.getDecisionDelayMs();
+      if (pauseMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, pauseMs));
+      }
+      const decision = this.autonomousPlayer.evaluateTrade(outcome.trade);
+      if (decision.accept) {
+        await msg.sendMessageToChat(msg.chatId, '.aceptar');
+        const tradeRes = this.gacha.acceptTrade({
+          chatId: msg.chatId,
+          acceptorPhone: MEI_BOT_PLAYER_ID,
+        });
+        if (tradeRes.status === 'accepted') {
+          await msg.replyText(
+            [
+              decision.reason,
+              '✅ *¡Intercambio completado!*',
+              `• *${proposerName}* recibió a ${rB.emoji} *${outcome.trade.targetCard.name}*`,
+              `• *Mei* recibió a ${rA.emoji} *${outcome.trade.proposerCard.name}*`,
+            ].join('\n'),
+          );
+        }
+      } else {
+        this.gacha.declineTrade(msg.chatId, MEI_BOT_PLAYER_ID);
+        await msg.replyText(decision.reason);
+      }
+    }
   }
 
   private async handleGachaAcceptTradeCommand(msg: IncomingBotMessage): Promise<void> {
@@ -1896,7 +2298,22 @@ export class MessageRouter {
     msg: IncomingBotMessage,
     targetToken: string,
   ): Promise<string | null> {
+    const cleanToken = targetToken.replace(/^@/, '').trim();
     const mentionedJid = this.pickNonBotMentionJid(msg);
+
+    // Allow trading or selling directly with Mei using `@Mei` or mentioning the bot JID
+    if (
+      !mentionedJid &&
+      (cleanToken.toLowerCase() === 'mei' ||
+        msg.isMentionedBot ||
+        msg.mentionedJids.some((j) => {
+          const u = (j.split(':')[0] ?? j).split('@')[0] ?? j;
+          return msg.botMentionTokens.includes(u);
+        }))
+    ) {
+      return MEI_BOT_PLAYER_ID;
+    }
+
     if (mentionedJid) {
       if (msg.isGroup && msg.resolveGroupParticipantPhone) {
         const resolved = await msg.resolveGroupParticipantPhone(msg.chatId, mentionedJid);
@@ -1907,7 +2324,6 @@ export class MessageRouter {
       return normalizeCanonicalUserId(mentionedJid);
     }
 
-    const cleanToken = targetToken.replace(/^@/, '').trim();
     if (!cleanToken) {
       return null;
     }

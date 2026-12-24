@@ -415,6 +415,38 @@ export class BotDatabase {
         )
         .run(Date.now());
     }
+
+    // One-time non-destructive recalibration of cached cards to balanced community AniList rarities (v3)
+    const rarityV3Flag = this.db
+      .prepare("SELECT value FROM bot_settings WHERE key = 'gacha_community_rarity_v3'")
+      .get() as { value: string } | undefined;
+    if (!rarityV3Flag) {
+      this.db.exec(`
+        UPDATE gacha_cards_cache
+        SET
+          rarity = CASE
+            WHEN favorites >= 14000 THEN 'mitico'
+            WHEN favorites >= 5000 THEN 'legendario'
+            WHEN favorites >= 1800 THEN 'epico'
+            WHEN favorites >= 600 THEN 'raro'
+            ELSE 'comun'
+          END,
+          value = CASE
+            WHEN favorites >= 14000 THEN 2500
+            WHEN favorites >= 5000 THEN 1000
+            WHEN favorites >= 1800 THEN 400
+            WHEN favorites >= 600 THEN 150
+            ELSE 50
+          END;
+      `);
+      this.db
+        .prepare(
+          `INSERT INTO bot_settings (key, value, updated_at)
+           VALUES ('gacha_community_rarity_v3', '1', ?)
+           ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = excluded.updated_at`,
+        )
+        .run(Date.now());
+    }
   }
 
   // --- Authorized chats ---
@@ -556,6 +588,14 @@ export class BotDatabase {
 
   setAiEnabled(enabled: boolean, now = Date.now()): void {
     this.setSetting('ai_enabled', enabled ? '1' : '0', now);
+  }
+
+  isGachaNoCdEnabled(): boolean {
+    return this.getSetting('gacha_no_cd') === '1';
+  }
+
+  setGachaNoCdEnabled(enabled: boolean, now = Date.now()): void {
+    this.setSetting('gacha_no_cd', enabled ? '1' : '0', now);
   }
 
   // --- Auth lockout / rate-limiting state ---
@@ -1149,29 +1189,65 @@ export class BotDatabase {
     return row !== undefined;
   }
 
-  getRandomUnownedCachedGachaCard(chatId: string): GachaCardCacheRecord | null {
+  countUnownedCachedGachaCardsByRarity(chatId: string, rarity: string): number {
     const row = this.db
       .prepare(
-        `SELECT c.mal_id, c.name, c.anime_title, c.image_url, c.favorites, c.rarity, c.value, c.cached_at
+        `SELECT COUNT(*) AS cnt
          FROM gacha_cards_cache c
-         WHERE NOT EXISTS (
-           SELECT 1 FROM user_cards uc WHERE uc.chat_id = ? AND uc.mal_id = c.mal_id
-         )
-         ORDER BY RANDOM()
-         LIMIT 1`,
+         WHERE c.rarity = ?
+           AND NOT EXISTS (
+             SELECT 1 FROM user_cards uc WHERE uc.chat_id = ? AND uc.mal_id = c.mal_id
+           )`,
       )
-      .get(chatId) as
-      | {
-          mal_id: number;
-          name: string;
-          anime_title: string | null;
-          image_url: string;
-          favorites: number;
-          rarity: string;
-          value: number;
-          cached_at: number;
-        }
-      | undefined;
+      .get(rarity, chatId) as { cnt: number } | undefined;
+    return Number(row?.cnt ?? 0);
+  }
+
+  getRandomUnownedCachedGachaCard(
+    chatId: string,
+    preferredRarity?: string,
+  ): GachaCardCacheRecord | null {
+    type RawRow = {
+      mal_id: number;
+      name: string;
+      anime_title: string | null;
+      image_url: string;
+      favorites: number;
+      rarity: string;
+      value: number;
+      cached_at: number;
+    };
+
+    let row: RawRow | undefined;
+    if (preferredRarity) {
+      row = this.db
+        .prepare(
+          `SELECT c.mal_id, c.name, c.anime_title, c.image_url, c.favorites, c.rarity, c.value, c.cached_at
+           FROM gacha_cards_cache c
+           WHERE c.rarity = ?
+             AND NOT EXISTS (
+               SELECT 1 FROM user_cards uc WHERE uc.chat_id = ? AND uc.mal_id = c.mal_id
+             )
+           ORDER BY RANDOM()
+           LIMIT 1`,
+        )
+        .get(preferredRarity, chatId) as RawRow | undefined;
+    }
+
+    if (!row) {
+      row = this.db
+        .prepare(
+          `SELECT c.mal_id, c.name, c.anime_title, c.image_url, c.favorites, c.rarity, c.value, c.cached_at
+           FROM gacha_cards_cache c
+           WHERE NOT EXISTS (
+             SELECT 1 FROM user_cards uc WHERE uc.chat_id = ? AND uc.mal_id = c.mal_id
+           )
+           ORDER BY RANDOM()
+           LIMIT 1`,
+        )
+        .get(chatId) as RawRow | undefined;
+    }
+
     if (!row) return null;
     return {
       malId: row.mal_id,

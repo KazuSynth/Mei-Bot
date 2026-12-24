@@ -18,6 +18,7 @@ import {
 import { GachaService } from './services/gacha-service.ts';
 import { GeminiChatService } from './services/gemini-service.ts';
 import { createGeminiWebBridgeAdapter } from './services/gemini-web-adapter.ts';
+import { MeiAutonomousPlayer } from './services/mei-autonomous-player.ts';
 import { StickerService } from './services/sticker-service.ts';
 import { VideoDownloaderService } from './services/video-downloader.ts';
 import { Semaphore } from './utils/concurrency.ts';
@@ -181,12 +182,20 @@ async function main(): Promise<void> {
     logger,
   });
 
+  const autonomousPlayer = new MeiAutonomousPlayer({
+    auth: authService,
+    gemini: geminiService,
+    gacha: gachaService,
+    logger,
+  });
+
   const router = new MessageRouter({
     auth: authService,
     gemini: geminiService,
     stickers: stickerService,
     videos: videoDownloader,
     gacha: gachaService,
+    autonomousPlayer,
     logger,
     startedAt,
     getBinariesStatus: () => binaries,
@@ -196,6 +205,7 @@ async function main(): Promise<void> {
     authDir: config.authDir,
     pairingPhone: savedConfig.whatsappPairingPhone,
     router,
+    autonomousPlayer,
     logger,
   });
 

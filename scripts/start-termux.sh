@@ -39,6 +39,15 @@ GEMINI_WEB_PY="$(command -v python3 || true)"
 GEMINI_WEB_PORT="${MEI_GEMINI_WEB_PORT:-8085}"
 if [[ -f "${PROJECT_DIR}/.env" ]] && grep -qE '^GEMINI_COOKIE_1PSID=' "${PROJECT_DIR}/.env"; then
   if [[ -n "${GEMINI_WEB_PY}" ]]; then
+    # Pick a free local loopback port so a leftover bridge process never causes HTTP 403 token mismatch
+    GEMINI_WEB_PORT="$("${GEMINI_WEB_PY}" -c "import socket; base=int('${GEMINI_WEB_PORT}'); p=base
+for cand in range(base, base+20):
+    s=socket.socket();
+    try:
+        s.bind(('127.0.0.1', cand)); p=cand; break
+    except OSError: pass
+    finally: s.close()
+print(p)")"
     export MEI_GEMINI_WEB_PORT="${GEMINI_WEB_PORT}"
     export MEI_GEMINI_WEB_URL="http://127.0.0.1:${GEMINI_WEB_PORT}"
     export MEI_GEMINI_WEB_TOKEN="$("${GEMINI_WEB_PY}" -c 'import secrets; print(secrets.token_hex(16))')"

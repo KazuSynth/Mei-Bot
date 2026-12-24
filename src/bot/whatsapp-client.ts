@@ -16,6 +16,7 @@ import makeWASocket, {
 import type { Logger } from 'pino';
 import qrcode from 'qrcode-terminal';
 import { validatePublicHttpsMediaUrl } from '../security/url-validator.ts';
+import type { MeiAutonomousPlayer } from '../services/mei-autonomous-player.ts';
 import { detectMediaSignature } from '../services/sticker-service.ts';
 import type {
   IncomingBotMessage,
@@ -28,6 +29,7 @@ export interface WhatsAppClientOptions {
   authDir: string;
   pairingPhone?: string;
   router: MessageRouter;
+  autonomousPlayer?: MeiAutonomousPlayer;
   logger: Logger;
 }
 
@@ -189,6 +191,7 @@ export class WhatsAppBotClient {
   private readonly authDir: string;
   private readonly pairingPhone?: string;
   private readonly router: MessageRouter;
+  private readonly autonomousPlayer?: MeiAutonomousPlayer;
   private readonly logger: Logger;
 
   private sock: WASocket | null = null;
@@ -199,11 +202,14 @@ export class WhatsAppBotClient {
 
   // Bounded ring set of message IDs sent by Mei-Bot to prevent self-reply loops
   private readonly sentMessageIds = new Set<string>();
+  // Small ring map of recent sent WAMessages so Mei can natively quote her chosen card with `.c`
+  private readonly sentMessagesById = new Map<string, WAMessage>();
 
   constructor(options: WhatsAppClientOptions) {
     this.authDir = options.authDir;
     this.pairingPhone = options.pairingPhone;
     this.router = options.router;
+    this.autonomousPlayer = options.autonomousPlayer;
     this.logger = options.logger;
   }
 
@@ -214,6 +220,7 @@ export class WhatsAppBotClient {
 
   async stop(): Promise<void> {
     this.stopped = true;
+    this.autonomousPlayer?.stop();
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -228,13 +235,22 @@ export class WhatsAppBotClient {
     }
   }
 
-  private trackSentId(id: string | null | undefined): void {
+  private trackSentId(id: string | null | undefined, rawMsg?: WAMessage | null): void {
     if (!id) return;
     this.sentMessageIds.add(id);
     if (this.sentMessageIds.size > 1000) {
       const first = this.sentMessageIds.values().next().value;
       if (first) {
         this.sentMessageIds.delete(first);
+      }
+    }
+    if (rawMsg) {
+      this.sentMessagesById.set(id, rawMsg);
+      if (this.sentMessagesById.size > 100) {
+        const oldest = this.sentMessagesById.keys().next().value;
+        if (oldest) {
+          this.sentMessagesById.delete(oldest);
+        }
       }
     }
   }
@@ -402,6 +418,29 @@ export class WhatsAppBotClient {
         this.reconnectAttempts = 0;
         this.logger.info({ user: sock.user?.id }, 'Mei-Bot connected to WhatsApp');
         console.log('\n✨ ¡Mei-Bot conectada a WhatsApp! Envía `.start` en el chat que quieras autorizar.\n');
+        this.autonomousPlayer?.attachTransport({
+          sendGroupText: async (targetChatId, body, quotedMessageId) => {
+            const quotedMsg = quotedMessageId ? this.sentMessagesById.get(quotedMessageId) : undefined;
+            const sent = await sock.sendMessage(
+              targetChatId,
+              { text: body },
+              quotedMsg ? { quoted: quotedMsg } : undefined,
+            );
+            this.trackSentId(sent?.key?.id, sent);
+          },
+          sendGroupImage: async (targetChatId, image, caption) => {
+            const jpegThumbnail = await buildJpegThumbnailBase64(image);
+            const sent = await sock.sendMessage(targetChatId, {
+              image,
+              caption,
+              jpegThumbnail,
+            });
+            const sentId = sent?.key?.id ?? null;
+            this.trackSentId(sentId, sent);
+            return sentId;
+          },
+        });
+        this.autonomousPlayer?.start();
       }
 
       if (connection === 'close') {
@@ -624,9 +663,14 @@ export class WhatsAppBotClient {
           leaveGroup: async (groupId) => {
             await sock.groupLeave(groupId);
           },
-          sendMessageToChat: async (targetChatId, body) => {
-            const sent = await sock.sendMessage(targetChatId, { text: body });
-            this.trackSentId(sent?.key?.id);
+          sendMessageToChat: async (targetChatId, body, quotedMessageId) => {
+            const quotedMsg = quotedMessageId ? this.sentMessagesById.get(quotedMessageId) : undefined;
+            const sent = await sock.sendMessage(
+              targetChatId,
+              { text: body },
+              quotedMsg ? { quoted: quotedMsg } : undefined,
+            );
+            this.trackSentId(sent?.key?.id, sent);
           },
           replyText: async (reply, mentions) => {
             const sent = await sock.sendMessage(chatId, { text: reply, mentions }, { quoted: rawMsg });
@@ -640,7 +684,7 @@ export class WhatsAppBotClient {
               { quoted: rawMsg },
             );
             const sentId = sent?.key?.id ?? null;
-            this.trackSentId(sentId);
+            this.trackSentId(sentId, sent);
             return sentId;
           },
           replySticker: async (webp, options?: StickerSendOptions) => {

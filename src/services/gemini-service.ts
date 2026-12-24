@@ -12,6 +12,7 @@ import {
   extractUserFacts,
   formatGroupMemoryBlock,
 } from './group-memory.ts';
+import { parseMeiAiActions } from './mei-actions.ts';
 import { MEI_SYSTEM_INSTRUCTION, sanitizeLlmOutput } from './mei-persona.ts';
 
 const MAX_USER_PROMPT_CHARS = 2500;
@@ -248,6 +249,7 @@ export class GeminiChatService {
     chatId: string,
     rawMessage: string,
     sender?: SenderIdentity,
+    extraContext?: string,
   ): Promise<string> {
     const userMessage = rawMessage.replace(/\u0000/g, '').trim();
     if (!userMessage) {
@@ -280,7 +282,12 @@ export class GeminiChatService {
       : undefined;
     const styleTerms = this.db.getTopGroupStyleTerms(chatId, 2, 10);
     const facts = this.db.getChatMemoryFacts(chatId, priorityUserId, 10);
-    const groupMemory = formatGroupMemoryBlock(styleTerms, facts);
+    const baseMemory = formatGroupMemoryBlock(styleTerms, facts);
+    const extraClean = extraContext?.trim() ?? '';
+    const groupMemory =
+      baseMemory && extraClean
+        ? `${baseMemory}\n${extraClean}`
+        : baseMemory || extraClean || undefined;
 
     const response = await this.webClient.sendChat({
       chatId,
@@ -296,13 +303,14 @@ export class GeminiChatService {
     });
 
     const sanitizedReply = sanitizeLlmOutput(response.text);
+    const historyText = parseMeiAiActions(sanitizedReply).text || sanitizedReply;
     const timestamp = this.now();
     const persistedInteractionId = response.metadata
       ? `${GEMINI_WEB_META_PREFIX}${JSON.stringify(response.metadata)}`
       : session?.lastInteractionId ?? null;
 
     this.db.appendChatMessage(chatId, 'user', userMessage, timestamp, senderName);
-    this.db.appendChatMessage(chatId, 'model', sanitizedReply, timestamp + 1, 'Mei');
+    this.db.appendChatMessage(chatId, 'model', historyText, timestamp + 1, 'Mei');
     this.db.upsertChatSession({
       chatId,
       active: true,

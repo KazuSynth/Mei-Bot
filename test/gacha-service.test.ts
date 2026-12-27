@@ -18,6 +18,7 @@ import {
   parseRarityFilter,
   validateCardImageUrl,
 } from '../src/services/gacha-service.ts';
+import { resolveGachaGameByQuery } from '../src/services/gacha-games-catalog.ts';
 import { GeminiChatService } from '../src/services/gemini-service.ts';
 import type { StickerService } from '../src/services/sticker-service.ts';
 import type { VideoDownloaderService } from '../src/services/video-downloader.ts';
@@ -139,32 +140,32 @@ function createMockRouterMessage(
 }
 
 describe('Anime Gacha Card Collectible System', () => {
-  it('calculates community-calibrated rarity, emoji, coin value, and mega-community visibility boost from AniList', () => {
+  it('calculates community-calibrated rarity, franchise visibility boost, and protagonist minimum Legendario floor', () => {
     assert.deepEqual(calculateRarityFromFavorites(0), {
       key: GachaRarity.Comun,
       label: 'Común',
       emoji: '⚪',
       value: 50,
     });
-    assert.deepEqual(calculateRarityFromFavorites(599), {
+    assert.deepEqual(calculateRarityFromFavorites(499), {
       key: GachaRarity.Comun,
       label: 'Común',
       emoji: '⚪',
       value: 50,
     });
-    assert.deepEqual(calculateRarityFromFavorites(600), {
+    assert.deepEqual(calculateRarityFromFavorites(500), {
       key: GachaRarity.Raro,
       label: 'Raro',
       emoji: '🔵',
       value: 150,
     });
-    assert.deepEqual(calculateRarityFromFavorites(1_799), {
+    assert.deepEqual(calculateRarityFromFavorites(1_599), {
       key: GachaRarity.Raro,
       label: 'Raro',
       emoji: '🔵',
       value: 150,
     });
-    assert.deepEqual(calculateRarityFromFavorites(1_800), {
+    assert.deepEqual(calculateRarityFromFavorites(1_600), {
       key: GachaRarity.Epico,
       label: 'Épico',
       emoji: '🟣',
@@ -195,11 +196,19 @@ describe('Anime Gacha Card Collectible System', () => {
       value: 2500,
     });
 
-    // Gentle +10% visibility boost for blockbuster franchises (>= 500k community on AniList)
-    assert.equal(calculateRarityFromFavorites(13_000, 600_000).key, GachaRarity.Mitico);
-    assert.equal(calculateRarityFromFavorites(4_600, 550_000).key, GachaRarity.Legendario);
-    // Does not over-inflate mid-tier characters into Mythic
-    assert.equal(calculateRarityFromFavorites(8_000, 600_000).key, GachaRarity.Legendario);
+    // Franchise visibility boost lifts well-known characters of huge franchises out of Común/Raro
+    assert.equal(calculateRarityFromFavorites(200, 500_000).key, GachaRarity.Raro);
+    assert.equal(calculateRarityFromFavorites(1_100, 650_000).key, GachaRarity.Epico);
+    assert.equal(calculateRarityFromFavorites(3_000, 650_000).key, GachaRarity.Legendario);
+    assert.equal(calculateRarityFromFavorites(9_500, 650_000).key, GachaRarity.Mitico);
+    // Does not over-inflate mid-tier characters (< 9k raw favs) into Mythic even in 600k+ franchises
+    assert.equal(calculateRarityFromFavorites(8_000, 650_000).key, GachaRarity.Legendario);
+
+    // Protagonists (role MAIN) are ALWAYS at least Legendario, even with low favourites
+    assert.equal(calculateRarityFromFavorites(50, 20_000, 'MAIN').key, GachaRarity.Legendario);
+    assert.equal(calculateRarityFromFavorites(1_200, 100_000, 'MAIN').key, GachaRarity.Legendario);
+    // Mythic protagonists remain Mythic (never downgraded)
+    assert.equal(calculateRarityFromFavorites(20_000, 600_000, 'MAIN').key, GachaRarity.Mitico);
 
     assert.equal(parseRarityFilter('común'), GachaRarity.Comun);
     assert.equal(parseRarityFilter('EPICO'), GachaRarity.Epico);
@@ -498,15 +507,16 @@ describe('Anime Gacha Card Collectible System', () => {
     assert.equal(unregRoll.images.length, 0);
     assert.equal(unregRoll.replies[0]?.includes('.user'), true);
 
-    // 1) User A rolls `.r` and claims `.c` in groupId
+    // 1) User A runs `.r` -> launches all 3 unique rolls at once, then claims card #1 with `.c`
     const rollA = createMockRouterMessage(
       { chatId: groupId, senderId: userAJid, text: '.r' },
       sentIdCounter,
     );
     await router.handleMessage(rollA.msg);
-    assert.equal(rollA.images.length, 1);
+    assert.equal(rollA.images.length, 3);
     const dropAId = rollA.images[0]!.id;
-    assert.equal(rollA.images[0]!.caption.includes('Tiradas restantes: *2/3*'), true);
+    assert.equal(rollA.images[0]!.caption.includes('Tirada *1/3*'), true);
+    assert.equal(rollA.images[2]!.caption.includes('Tirada *3/3*'), true);
 
     const claimA = createMockRouterMessage(
       { chatId: groupId, senderId: userAJid, quotedMessageId: dropAId, text: '.c' },
@@ -515,13 +525,13 @@ describe('Anime Gacha Card Collectible System', () => {
     await router.handleMessage(claimA.msg);
     assert.equal(claimA.replies[0]?.includes('reclamó'), true);
 
-    // 1b) `.cd` shows User A has 2/3 rolls left and `.c` on 15m cooldown
+    // 1b) `.cd` shows User A used all 3/3 rolls (0/3 left) and `.c` on 15m cooldown
     const cdA = createMockRouterMessage(
       { chatId: groupId, senderId: userAJid, text: '.cd' },
       sentIdCounter,
     );
     await router.handleMessage(cdA.msg);
-    assert.equal(cdA.replies[0]?.includes('2/3'), true);
+    assert.equal(cdA.replies[0]?.includes('0/3'), true);
     assert.equal(cdA.replies[0]?.includes('En enfriamiento'), true);
 
     // 1c) Per-group isolation: in `otherGroupId`, User A has 0 cards and 3/3 rolls ready!
@@ -540,13 +550,13 @@ describe('Anime Gacha Card Collectible System', () => {
     assert.equal(cdOtherGroup.replies[0]?.includes('3/3'), true);
     assert.equal(cdOtherGroup.replies[0]?.includes('Listo para reclamar'), true);
 
-    // 2) User B rolls `.r` and claims `.c` in groupId (guaranteed DIFFERENT character because no repeats!)
+    // 2) User B rolls `.r` (3 cards) and claims `.c` in groupId (guaranteed DIFFERENT character because no repeats!)
     const rollB = createMockRouterMessage(
       { chatId: groupId, senderId: userBJid, text: '.r' },
       sentIdCounter,
     );
     await router.handleMessage(rollB.msg);
-    assert.equal(rollB.images.length, 1);
+    assert.equal(rollB.images.length, 3);
     const dropBId = rollB.images[0]!.id;
 
     const claimB = createMockRouterMessage(
@@ -620,7 +630,7 @@ describe('Anime Gacha Card Collectible System', () => {
     assert.equal(db.listUserCards(groupId, userAPhone)[0]!.malId, userBCardBefore.malId);
     assert.equal(db.listUserCards(groupId, userBPhone)[0]!.malId, userACardBefore.malId);
 
-    // 6) `.vender 1` deletes card from User A in groupId and credits coins in groupId
+    // 6) `.vender 1` deletes card from User A in groupId and credits coins on top of 1,000 starting coins
     const sellA = createMockRouterMessage(
       { chatId: groupId, senderId: userAJid, text: '.vender 1' },
       sentIdCounter,
@@ -628,8 +638,8 @@ describe('Anime Gacha Card Collectible System', () => {
     await router.handleMessage(sellA.msg);
     assert.equal(sellA.replies[0]?.includes('Vendiste'), true);
     assert.equal(db.listUserCards(groupId, userAPhone).length, 0);
-    assert.equal(db.getUserGachaState(groupId, userAPhone).coins, userBCardBefore.value);
-    assert.equal(db.getUserGachaState(otherGroupId, userAPhone).coins, 0);
+    assert.equal(db.getUserGachaState(groupId, userAPhone).coins, 1000 + userBCardBefore.value);
+    assert.equal(db.getUserGachaState(otherGroupId, userAPhone).coins, 1000);
 
     db.close();
   });
@@ -680,12 +690,19 @@ describe('Anime Gacha Card Collectible System', () => {
       return new Response('Not found', { status: 404 });
     }) as typeof fetch;
 
+    let randCall = 0;
     const gacha = new GachaService({
       db,
       logger: createLogger('fatal'),
       fetchFn: aniFetch,
       dnsResolver: PUBLIC_DNS,
       apiMinIntervalMs: 0,
+      // Roll Mítico (0) for tier to match Satoru Gojou mock, then 50 (>=30 gacha / >=25 recent) for AniList top-page path
+      randomIntFn: (min, max) => {
+        const idx = randCall++;
+        if (max === 100 && idx % 3 === 0) return min;
+        return Math.min(max - 1, min + 50);
+      },
     });
 
     const r1 = await gacha.rollCard(groupId, '5491111111111');
@@ -706,12 +723,12 @@ describe('Anime Gacha Card Collectible System', () => {
     db.close();
   });
 
-  it('supports P2P card selling (.vender <nº> @usuario <precio> + .comprar/.aceptar) with strict <3x price cap', async () => {
-    assert.equal(getMaxPlayerSalePrice(50), 149);
-    assert.equal(getMaxPlayerSalePrice(150), 449);
-    assert.equal(getMaxPlayerSalePrice(400), 1199);
-    assert.equal(getMaxPlayerSalePrice(1000), 2999);
-    assert.equal(getMaxPlayerSalePrice(2500), 7499);
+  it('supports P2P card selling (.vender <nº> @usuario <precio> + .comprar/.aceptar) with max 3x cap and 1,000 starting coins', async () => {
+    assert.equal(getMaxPlayerSalePrice(50), 150);
+    assert.equal(getMaxPlayerSalePrice(150), 450);
+    assert.equal(getMaxPlayerSalePrice(400), 1200);
+    assert.equal(getMaxPlayerSalePrice(1000), 3000);
+    assert.equal(getMaxPlayerSalePrice(2500), 7500);
 
     const db = new BotDatabase(':memory:');
     let now = 1_700_000_000_000;
@@ -777,7 +794,7 @@ describe('Anime Gacha Card Collectible System', () => {
     });
     assert.equal(buyerSeed.status, 'claimed');
     db.sellUserCardAtomically(groupId, buyerPhone, buyerSeed.cardId, 3);
-    assert.equal(db.getUserGachaState(groupId, buyerPhone).coins, 2500);
+    assert.equal(db.getUserGachaState(groupId, buyerPhone).coins, 3500);
 
     const gacha = new GachaService({
       db,
@@ -817,20 +834,25 @@ describe('Anime Gacha Card Collectible System', () => {
         chatId: groupId,
         senderId: sellerJid,
         mentionedJids: [buyerJid],
-        text: '.vender 1 @Sofia 3000',
+        text: '.vender 1 @Sofia 3001',
       },
       sentIdCounter,
     );
     await router.handleMessage(tooExpensive.msg);
-    assert.equal(tooExpensive.replies[0]?.includes('triplicar'), true);
-    assert.equal(tooExpensive.replies[0]?.includes('2,999'), true);
+    assert.equal(tooExpensive.replies[0]?.includes('3x'), true);
+    assert.equal(tooExpensive.replies[0]?.includes('3,000'), true);
+
+    // Spend buyer's coins down via `.cpay` or test against a card worth 2,500? Use a fresh poor buyer!
+    const poorPhone = '5491133333333';
+    const poorJid = `${poorPhone}@s.whatsapp.net`;
+    db.registerUniqueUser(poorPhone, 'Diego', now);
 
     const notEnoughCoins = createMockRouterMessage(
       {
         chatId: groupId,
         senderId: sellerJid,
-        mentionedJids: [buyerJid],
-        text: '.vender 1 @Sofia 2600',
+        mentionedJids: [poorJid],
+        text: '.vender 1 @Diego 2600',
       },
       sentIdCounter,
     );
@@ -878,8 +900,346 @@ describe('Anime Gacha Card Collectible System', () => {
     assert.equal(db.listUserCards(groupId, sellerPhone).length, 0);
     assert.equal(db.listUserCards(groupId, buyerPhone).length, 1);
     assert.equal(db.listUserCards(groupId, buyerPhone)[0]!.malId, 45627);
-    assert.equal(db.getUserGachaState(groupId, buyerPhone).coins, 300);
-    assert.equal(db.getUserGachaState(groupId, sellerPhone).coins, 2200);
+    assert.equal(db.getUserGachaState(groupId, buyerPhone).coins, 1300);
+    assert.equal(db.getUserGachaState(groupId, sellerPhone).coins, 3200);
+
+    db.close();
+  });
+
+  it('gives every new user 1,000 starting coins, supports `.cpay` (500 coins, bypasses CD), and searches `.anime`/`.manga` with group ownership', async () => {
+    const db = new BotDatabase(':memory:');
+    const now = 1_700_000_000_000;
+    const sentIdCounter = { value: 0 };
+    const groupId = '12036300097@g.us';
+    const userPhone = '5491111111111';
+    const userJid = `${userPhone}@s.whatsapp.net`;
+
+    db.authorizeChat(groupId, userJid);
+    db.registerUniqueUser(userPhone, 'Kazu', now);
+
+    // Every new user starts with 1,000 coins!
+    assert.equal(db.getUserGachaState(groupId, userPhone).coins, 1000);
+
+    const searchFetch = (async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.startsWith('https://graphql.anilist.co')) {
+        const body = typeof init?.body === 'string' ? init.body : '';
+        if (body.includes('Media(search:')) {
+          return new Response(
+            JSON.stringify({
+              data: {
+                Media: {
+                  id: 113415,
+                  type: 'ANIME',
+                  popularity: 950_000,
+                  title: { romaji: 'Jujutsu Kaisen', english: 'JUJUTSU KAISEN' },
+                  characters: {
+                    nodes: [
+                      {
+                        id: 127691,
+                        name: { full: 'Satoru Gojou' },
+                        favourites: 40_000,
+                        image: { large: 'https://s4.anilist.co/file/anilistcdn/character/large/b127691-test.jpg' },
+                      },
+                      {
+                        id: 126635,
+                        name: { full: 'Megumi Fushiguro' },
+                        favourites: 9_000,
+                        image: { large: 'https://s4.anilist.co/file/anilistcdn/character/large/b126635-test.jpg' },
+                      },
+                    ],
+                  },
+                },
+              },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        return createFakeAniListFetch()(input, init);
+      }
+      return createFakeAniListFetch()(input, init);
+    }) as typeof fetch;
+
+    const gacha = new GachaService({
+      db,
+      logger: createLogger('fatal'),
+      fetchFn: searchFetch,
+      dnsResolver: PUBLIC_DNS,
+      now: () => now,
+      apiMinIntervalMs: 0,
+      randomIntFn: (min) => min,
+    });
+    const auth = new AuthService({ db, onOtpGenerated: () => {} });
+    const gemini = new GeminiChatService({
+      db,
+      webClient: {
+        async sendChat() { return { text: 'ok', metadata: null }; },
+        async checkHealth() { return { reachable: true, ready: true }; },
+      },
+      logger: createLogger('fatal'),
+      now: () => now,
+    });
+    const router = new MessageRouter({
+      auth,
+      gemini,
+      stickers: {} as StickerService,
+      videos: {} as VideoDownloaderService,
+      gacha,
+      logger: createLogger('fatal'),
+      startedAt: now,
+      getBinariesStatus: () => ({
+        ffmpeg: { available: true, version: 'ok' },
+        ffprobe: { available: true, version: 'ok' },
+        ytDlp: { available: true, version: 'ok' },
+      }),
+    });
+
+    // Seed two drops and claim #1 free (`.c`), putting `.c` on 15m cooldown
+    const gojoCard = {
+      malId: 1_000_127_691,
+      name: 'Satoru Gojou',
+      animeTitle: 'Jujutsu Kaisen',
+      imageUrl: 'https://s4.anilist.co/file/anilistcdn/character/large/b127691-test.jpg',
+      favorites: 40_000,
+      rarity: GachaRarity.Mitico,
+      value: 2500,
+      cachedAt: now,
+    };
+    const megumiCard = {
+      malId: 1_000_126_635,
+      name: 'Megumi Fushiguro',
+      animeTitle: 'Jujutsu Kaisen',
+      imageUrl: 'https://s4.anilist.co/file/anilistcdn/character/large/b126635-test.jpg',
+      favorites: 9_000,
+      rarity: GachaRarity.Legendario,
+      value: 1000,
+      cachedAt: now,
+    };
+    const yujiCard = {
+      malId: 1_000_127_212,
+      name: 'Yuuji Itadori',
+      animeTitle: 'Jujutsu Kaisen',
+      imageUrl: 'https://s4.anilist.co/file/anilistcdn/character/large/b127212-test.jpg',
+      favorites: 8_000,
+      rarity: GachaRarity.Legendario,
+      value: 1000,
+      cachedAt: now,
+    };
+    db.upsertGachaCardsBatch([gojoCard, megumiCard, yujiCard]);
+
+    gacha.registerActiveDrop({ messageId: 'D1', chatId: groupId, card: gojoCard, rollerPhone: userPhone });
+    gacha.registerActiveDrop({ messageId: 'D2', chatId: groupId, card: megumiCard, rollerPhone: userPhone });
+    gacha.registerActiveDrop({ messageId: 'D3', chatId: groupId, card: yujiCard, rollerPhone: userPhone });
+
+    const freeClaim = createMockRouterMessage(
+      { chatId: groupId, senderId: userJid, quotedMessageId: 'D1', text: '.c' },
+      sentIdCounter,
+    );
+    await router.handleMessage(freeClaim.msg);
+    assert.equal(freeClaim.replies[0]?.includes('reclamó'), true);
+
+    // Second free `.c` is blocked by 15m cooldown (hints `.cpay`)
+    const blockedFree = createMockRouterMessage(
+      { chatId: groupId, senderId: userJid, quotedMessageId: 'D2', text: '.c' },
+      sentIdCounter,
+    );
+    await router.handleMessage(blockedFree.msg);
+    assert.equal(blockedFree.replies[0]?.includes('.cpay'), true);
+
+    // `.cpay` bypasses cooldown and deducts 500 coins (1000 -> 500)!
+    const paidClaim1 = createMockRouterMessage(
+      { chatId: groupId, senderId: userJid, quotedMessageId: 'D2', text: '.cpay' },
+      sentIdCounter,
+    );
+    await router.handleMessage(paidClaim1.msg);
+    assert.equal(paidClaim1.replies[0]?.includes('500'), true);
+    assert.equal(db.getUserGachaState(groupId, userPhone).coins, 500);
+
+    // Second `.cpay` succeeds too (500 -> 0 coins)!
+    const paidClaim2 = createMockRouterMessage(
+      { chatId: groupId, senderId: userJid, quotedMessageId: 'D3', text: '.cpay' },
+      sentIdCounter,
+    );
+    await router.handleMessage(paidClaim2.msg);
+    assert.equal(db.getUserGachaState(groupId, userPhone).coins, 0);
+
+    // `.anime jjk` resolves nickname -> shows Jujutsu Kaisen characters & ownership (`🔒 *Kazu*`)!
+    const searchAnime = createMockRouterMessage(
+      { chatId: groupId, senderId: userJid, text: '.anime jjk' },
+      sentIdCounter,
+    );
+    await router.handleMessage(searchAnime.msg);
+    const out = searchAnime.replies[0] ?? '';
+    assert.equal(out.includes('Jujutsu Kaisen'), true);
+    assert.equal(out.includes('Satoru Gojou'), true);
+    assert.equal(out.includes('🔒 *Kazu*'), true);
+
+    db.close();
+  });
+
+  it('resolves live Gacha Games (Honkai: Star Rail, Genshin, WuWa, ZZZ, Blue Archive, FGO, Uma Musume), validates anti-SSRF CDNs, and reports group ownership', async () => {
+    assert.equal(resolveGachaGameByQuery('honkai star rail')?.id, 'hsr');
+    assert.equal(resolveGachaGameByQuery('HSR')?.id, 'hsr');
+    assert.equal(resolveGachaGameByQuery('genshin')?.id, 'genshin');
+    assert.equal(resolveGachaGameByQuery('wuwa')?.id, 'wuwa');
+    assert.equal(resolveGachaGameByQuery('zzz')?.id, 'zzz');
+    assert.equal(resolveGachaGameByQuery('blue archive')?.id, 'blue_archive');
+    assert.equal(resolveGachaGameByQuery('fgo')?.id, 'fgo');
+    assert.equal(resolveGachaGameByQuery('uma musume')?.id, 'uma_musume');
+    assert.equal(resolveGachaGameByQuery('Breaking Bad'), null);
+
+    // Allowlisted gacha CDN URLs pass anti-SSRF; arbitrary hosts still rejected
+    const hsrImg = await validateCardImageUrl(
+      'https://raw.githubusercontent.com/Mar-7th/StarRailRes/master/image/character_preview/1005.png',
+      PUBLIC_DNS,
+    );
+    assert.equal(hsrImg.startsWith('https://raw.githubusercontent.com/'), true);
+    await assert.rejects(() =>
+      validateCardImageUrl('https://evil.example.com/image.png', PUBLIC_DNS),
+    );
+
+    const db = new BotDatabase(':memory:');
+    const now = 1_700_000_000_000;
+    const groupId = '12036300098@g.us';
+    const userPhone = '5491199998888';
+    db.authorizeChat(groupId, `${userPhone}@s.whatsapp.net`);
+    db.registerUniqueUser(userPhone, 'Astra', now);
+
+    const hsrMockFetch = (async (input: string | URL | Request): Promise<Response> => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('StarRailRes/master/index_new/en/characters.json')) {
+        return new Response(
+          JSON.stringify({
+            '1005': { id: '1005', name: 'Kafka', rarity: 5, path: 'Warlock', preview: 'image/character_preview/1005.png' },
+            '1407': { id: '1407', name: 'Castorice', rarity: 5, path: 'Memory', preview: 'image/character_preview/1407.png' },
+            '1001': { id: '1001', name: 'March 7th', rarity: 4, path: 'Knight', preview: 'image/character_preview/1001.png' },
+            '8001': { id: '8001', name: '{NICKNAME}', rarity: 5, path: 'Warrior', preview: 'image/character_preview/8001.png' },
+            '8002': { id: '8002', name: '{NICKNAME}', rarity: 5, path: 'Warrior', preview: 'image/character_preview/8002.png' },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response('not found', { status: 404 });
+    }) as typeof fetch;
+
+    const gacha = new GachaService({
+      db,
+      logger: createLogger('fatal'),
+      fetchFn: hsrMockFetch,
+      dnsResolver: PUBLIC_DNS,
+      now: () => now,
+      apiMinIntervalMs: 0,
+    });
+
+    // Search via `.anime honkai star rail` (preferredType ANIME still catches HSR gacha game!)
+    const res1 = await gacha.searchSeriesCharacters(groupId, 'honkai star rail', 'ANIME');
+    assert.equal(res1.found, true);
+    if (!res1.found) return;
+    assert.equal(res1.mediaType, 'GAME');
+    assert.equal(res1.titleRomaji, 'Honkai: Star Rail');
+    // Male+Female Trailblazer Destruction deduplicated into 1 clean card!
+    assert.equal(res1.totalCharacters, 4);
+    const kafka = res1.characters.find((c) => c.card.name === 'Kafka');
+    assert.ok(kafka);
+    assert.equal(kafka.card.rarity, GachaRarity.Mitico);
+    assert.equal(kafka.ownerPhone, null);
+    const trailblazer = res1.characters.find((c) => c.card.name === 'Trailblazer (Destruction)');
+    assert.ok(trailblazer);
+    assert.equal(trailblazer.card.rarity, GachaRarity.Legendario);
+    const march = res1.characters.find((c) => c.card.name === 'March 7th');
+    assert.ok(march);
+    assert.equal(march.card.rarity, GachaRarity.Legendario);
+
+    // Claim Kafka in the group -> next search shows Astra owns Kafka while others remain free!
+    gacha.registerActiveDrop({ messageId: 'HSR1', chatId: groupId, card: kafka.card, rollerPhone: userPhone });
+    const claim = gacha.claimDrop({ messageId: 'HSR1', chatId: groupId, claimerPhone: userPhone });
+    assert.equal(claim.status, 'claimed');
+
+    const res2 = await gacha.searchSeriesCharacters(groupId, 'hsr', 'GAME');
+    assert.equal(res2.found, true);
+    if (!res2.found) return;
+    const kafkaAfter = res2.characters.find((c) => c.card.name === 'Kafka');
+    assert.equal(kafkaAfter?.ownerPhone, userPhone);
+    const castoriceAfter = res2.characters.find((c) => c.card.name === 'Castorice');
+    assert.equal(castoriceAfter?.ownerPhone, null);
+
+    db.close();
+  });
+
+  it('refreshes existing cached & owned AniList cards in SQLite so protagonists become at least Legendario', async () => {
+    const db = new BotDatabase(':memory:');
+    const now = 1_700_000_000_000;
+    const groupId = '12036300099@g.us';
+    const userPhone = '5491177776666';
+
+    // Simulate an already-cached protagonist previously misclassified as `comun`
+    db.upsertGachaCardsBatch([
+      {
+        malId: 1_000_042_000,
+        name: 'Prota Conocido',
+        animeTitle: 'Popular Anime',
+        imageUrl: 'https://s4.anilist.co/file/anilistcdn/character/large/b42000-test.jpg',
+        favorites: 350,
+        rarity: GachaRarity.Comun,
+        value: 50,
+        cachedAt: now - 10_000,
+      },
+    ]);
+
+    const refreshFetch = (async (input: string | URL | Request): Promise<Response> => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.startsWith('https://graphql.anilist.co')) {
+        return new Response(
+          JSON.stringify({
+            data: {
+              Page: {
+                characters: [
+                  {
+                    id: 42_000,
+                    name: { full: 'Prota Conocido' },
+                    favourites: 350,
+                    image: {
+                      large: 'https://s4.anilist.co/file/anilistcdn/character/large/b42000-test.jpg',
+                    },
+                    media: {
+                      edges: [
+                        {
+                          characterRole: 'MAIN',
+                          node: { popularity: 450_000, title: { romaji: 'Popular Anime' } },
+                        },
+                      ],
+                    },
+                  },
+                ],
+              },
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response('not found', { status: 404 });
+    }) as typeof fetch;
+
+    const gacha = new GachaService({
+      db,
+      logger: createLogger('fatal'),
+      fetchFn: refreshFetch,
+      dnsResolver: PUBLIC_DNS,
+      now: () => now,
+      apiMinIntervalMs: 0,
+    });
+
+    const first = await gacha.refreshCachedCardRarities();
+    assert.equal(first.skipped, false);
+    assert.equal(first.updated, 1);
+
+    const updated = db.getGachaCardByMalId(1_000_042_000);
+    assert.equal(updated?.rarity, GachaRarity.Legendario);
+    assert.equal(updated?.value, 1000);
+
+    // Second call skips because setting `gacha_rarity_refresh_v4` is already recorded
+    const second = await gacha.refreshCachedCardRarities();
+    assert.equal(second.skipped, true);
 
     db.close();
   });

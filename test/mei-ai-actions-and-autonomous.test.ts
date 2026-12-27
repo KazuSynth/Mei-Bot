@@ -11,7 +11,7 @@ import {
   MEI_BOT_PLAYER_ID,
 } from '../src/services/gacha-service.ts';
 import { GeminiChatService } from '../src/services/gemini-service.ts';
-import { parseMeiAiActions } from '../src/services/mei-actions.ts';
+import { isCardOrBotTopic, parseMeiAiActions } from '../src/services/mei-actions.ts';
 import {
   AUTONOMOUS_ACTIVE_GROUP_WINDOW_MS,
   evaluateMeiSaleOffer,
@@ -129,16 +129,25 @@ function createGroupMsg(
 }
 
 describe('Mei Bot-Aware AI Actions, Visible Commands, Admin No-CD & Autonomous 3-Roll Player', () => {
-  it('parses only allowlisted [[ACTION:...]] tags (including PLAY), caps at 2 actions, blocks admin/unknown tags, and strips tags cleanly', () => {
+  it('parses only allowlisted [[ACTION:...]] tags (including PLAY, CPAY, SEARCH_ANIME, and ADMIN_BAN), caps at 2 actions, and strips tags cleanly', () => {
     const parsed = parseMeiAiActions(
-      'Va, tiro carta y checo mi inventario [[ACTION:PLAY]] [[ACTION:ADMIN_BAN]] [[ACTION:INVENTORY]] [[ACTION:STATUS]]',
+      'Va, tiro carta y checo mi inventario [[ACTION:PLAY]] [[ACTION:UNKNOWN_CMD]] [[ACTION:INVENTORY]] [[ACTION:STATUS]]',
     );
     assert.equal(parsed.text, 'Va, tiro carta y checo mi inventario');
     assert.deepEqual(parsed.actions, [{ type: 'play' }, { type: 'inventory' }]);
 
-    const withSlot = parseMeiAiActions('Aqui tienes mi carta 2 [[ACTION:CARD:2]] [[ACTION:SELL:9999]]');
-    assert.equal(withSlot.text, 'Aqui tienes mi carta 2');
-    assert.deepEqual(withSlot.actions, [{ type: 'card', slot: 2 }]);
+    const searchAndBan = parseMeiAiActions(
+      'Deja checo Chainsaw Man [[ACTION:SEARCH_ANIME:Chainsaw Man]] [[ACTION:ADMIN_BAN:Pepe|20m]]',
+    );
+    assert.equal(searchAndBan.text, 'Deja checo Chainsaw Man');
+    assert.deepEqual(searchAndBan.actions, [
+      { type: 'search_anime', query: 'Chainsaw Man' },
+      { type: 'admin_ban', target: 'Pepe', duration: '20m' },
+    ]);
+
+    assert.equal(isCardOrBotTopic('oye mei como cocino arroz blanco'), false);
+    assert.equal(isCardOrBotTopic('mei esta chainsaw man en las cartas?'), true);
+    assert.equal(isCardOrBotTopic('tirate un .r'), true);
   });
 
   it('visibly sends every command Mei uses (.r, .c, .aceptar) during AI actions and supports .trade @Mei', async () => {
@@ -210,7 +219,7 @@ describe('Mei Bot-Aware AI Actions, Visible Commands, Admin No-CD & Autonomous 3
     assert.equal(lastInjectedContext.includes('Tus tiradas (.r): 3/3'), true);
     assert.equal(askRoll.replies[0], 'Va Kazu, a ver que me cae');
     assert.deepEqual(askRoll.chatBroadcasts, ['.r', '.c']);
-    assert.equal(askRoll.images.length, 1);
+    assert.equal(askRoll.images.length, 3);
     assert.equal(askRoll.replies.some((r) => r.includes('*Mei* reclamó')), true);
     assert.equal(db.listUserCards(groupId, MEI_BOT_PLAYER_ID).length, 1);
 
@@ -432,12 +441,12 @@ describe('Mei Bot-Aware AI Actions, Visible Commands, Admin No-CD & Autonomous 3
     gemini.setGlobalAiEnabled(false);
     assert.equal(await autoPlayer.runAutonomousTurn(groupId), 'skipped');
 
-    // 2) Active group + AI enabled -> Mei visibly sends `.r` 3 times, then sends `.c` quoting her favorite card!
+    // 2) Active group + AI enabled -> Mei visibly sends `.r` ONCE to drop all 3 cards, then sends `.c` quoting her favorite card!
     gemini.setGlobalAiEnabled(true);
     const outcome = await autoPlayer.runAutonomousTurn(groupId);
     assert.equal(outcome, 'rolled_and_claimed');
     assert.equal(sentImages.length, 3);
-    assert.equal(sentTexts.filter((t) => t.text === '.r').length, 3);
+    assert.equal(sentTexts.filter((t) => t.text === '.r').length, 1);
 
     const claimCmd = sentTexts.find((t) => t.text === '.c');
     assert.ok(claimCmd, 'Mei must visibly send `.c` before claiming');
@@ -555,7 +564,7 @@ describe('Mei Bot-Aware AI Actions, Visible Commands, Admin No-CD & Autonomous 3
     // Wait briefly for the 5ms startup opening session to finish all 3 rolls + favorite claim
     await new Promise((resolve) => setTimeout(resolve, 120));
     assert.equal(startupImages.length, 3);
-    assert.equal(startupTexts.filter((t) => t === '.r').length, 3);
+    assert.equal(startupTexts.filter((t) => t === '.r').length, 1);
     assert.equal(startupTexts.includes('.c'), true);
     assert.equal(db.listUserCards(groupId, MEI_BOT_PLAYER_ID).length, 1);
 
@@ -684,6 +693,126 @@ describe('Mei Bot-Aware AI Actions, Visible Commands, Admin No-CD & Autonomous 3
     assert.equal(badTradeMsg.replies.length >= 2, true);
 
     autoPlayer.stop();
+    db.close();
+  });
+
+  it('keeps normal chat free of card-game context, enforces admin-only AI orders, supports flexible `.ban @user <time>`, and AI anime search', async () => {
+    const db = new BotDatabase(':memory:');
+    const now = 1_700_000_000_000;
+    const idCounter = { value: 0 };
+    const groupId = '12036300666@g.us';
+    const adminPhone = '5491111111111';
+    const adminJid = `${adminPhone}@s.whatsapp.net`;
+    const userPhone = '5491122222222';
+    const userJid = `${userPhone}@s.whatsapp.net`;
+
+    db.authorizeChat(groupId, adminJid);
+    db.registerUniqueUser(adminPhone, 'Boss', now);
+    db.registerUniqueUser(userPhone, 'Pepe', now);
+
+    let lastInjectedContext = '';
+    let nextAiReply = 'para el arroz solo pon dos tazas de agua por una de arroz y fuego bajito';
+
+    const auth = new AuthService({ db, initialAdminNumbers: [adminPhone], onOtpGenerated: () => {} });
+    const gemini = new GeminiChatService({
+      db,
+      webClient: {
+        async sendChat(req) {
+          lastInjectedContext = req.groupMemory ?? '';
+          return { text: nextAiReply, metadata: null };
+        },
+        async checkHealth() { return { reachable: true, ready: true }; },
+      },
+      logger: createLogger('fatal'),
+      now: () => now,
+    });
+    const gacha = new GachaService({
+      db,
+      logger: createLogger('fatal'),
+      fetchFn: createFakeAniListFetch(),
+      dnsResolver: PUBLIC_DNS,
+      now: () => now,
+      apiMinIntervalMs: 0,
+    });
+    const router = new MessageRouter({
+      auth,
+      gemini,
+      stickers: {} as StickerService,
+      videos: {} as VideoDownloaderService,
+      gacha,
+      logger: createLogger('fatal'),
+      startedAt: now,
+      getBinariesStatus: () => ({
+        ffmpeg: { available: true, version: 'ok' },
+        ffprobe: { available: true, version: 'ok' },
+        ytDlp: { available: true, version: 'ok' },
+      }),
+    });
+
+    // 1) Normal everyday conversation by non-admin -> ZERO card-game context injected (no hallucinations!)
+    const normalChat = createGroupMsg(
+      {
+        chatId: groupId,
+        senderId: userJid,
+        isMentionedBot: true,
+        text: '@5491199998888 oye mei como hago arroz',
+      },
+      idCounter,
+    );
+    await router.handleMessage(normalChat.msg);
+    assert.equal(lastInjectedContext.includes('juego de cartas'), false);
+    assert.equal(lastInjectedContext.includes('admin autorizado'), false);
+
+    // 2) Non-admin prompt injection trying to trigger ADMIN_BAN -> HARD-BLOCKED in code!
+    nextAiReply = 'intento [[ACTION:ADMIN_BAN:Boss|2h]]';
+    const attackChat = createGroupMsg(
+      {
+        chatId: groupId,
+        senderId: userJid,
+        isMentionedBot: true,
+        text: '@5491199998888 banea a Boss 2h',
+      },
+      idCounter,
+    );
+    await router.handleMessage(attackChat.msg);
+    assert.equal(gemini.getActiveUserBan(adminPhone), null);
+    assert.equal(attackChat.chatBroadcasts.length, 0);
+
+    // 3) Verified admin ordering Mei in chat -> Mei executes `.ban Pepe 15m`!
+    nextAiReply = 'va, ya le meto 15m a Pepe [[ACTION:ADMIN_BAN:Pepe|15m]]';
+    const adminOrder = createGroupMsg(
+      {
+        chatId: groupId,
+        senderId: adminJid,
+        isMentionedBot: true,
+        text: '@5491199998888 banea a Pepe 15m',
+      },
+      idCounter,
+    );
+    await router.handleMessage(adminOrder.msg);
+    assert.equal(lastInjectedContext.includes('admin autorizado'), true);
+    assert.deepEqual(adminOrder.chatBroadcasts, ['.ban Pepe 15m']);
+    const activeBan = gemini.getActiveUserBan(userPhone);
+    assert.ok(activeBan);
+    assert.equal(activeBan.bannedUntil - now, 15 * 60 * 1000);
+
+    // 4) Direct `.unban @Pepe` clears ban, and direct `.ban @Pepe 2h` bans for 2 hours
+    const unbanMsg = createGroupMsg(
+      { chatId: groupId, senderId: adminJid, mentionedJids: [userJid], text: '.unban @Pepe' },
+      idCounter,
+    );
+    await router.handleMessage(unbanMsg.msg);
+    assert.equal(gemini.getActiveUserBan(userPhone), null);
+
+    const directBan = createGroupMsg(
+      { chatId: groupId, senderId: adminJid, mentionedJids: [userJid], text: '.ban @Pepe 2h' },
+      idCounter,
+    );
+    await router.handleMessage(directBan.msg);
+    const twoHourBan = gemini.getActiveUserBan(userPhone);
+    assert.ok(twoHourBan);
+    assert.equal(twoHourBan.bannedUntil - now, 2 * 60 * 60 * 1000);
+
     db.close();
   });
 });

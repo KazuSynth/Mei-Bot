@@ -39,6 +39,83 @@ const BAILEYS_BUILT_IN_SOUND_LIMIT_SEC = 30;
 const MAX_THUMB_BYTES = 32 * 1024;
 
 /**
+ * Converts static WebP buffers (e.g. Blue Archive / Wuthering Waves portraits) to JPEG
+ * strictly in memory via ffmpeg pipes (zero disk I/O) so every WhatsApp Android/iOS client
+ * displays card photos crisply without blank thumbnails.
+ */
+function ensureWhatsAppPhotoBuffer(imageBuf: Buffer): Promise<Buffer> {
+  if (detectMediaSignature(imageBuf).ext !== 'webp') {
+    return Promise.resolve(imageBuf);
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (value: Buffer): void => {
+      if (!settled) {
+        settled = true;
+        resolve(value);
+      }
+    };
+
+    try {
+      const child = spawn(
+        'ffmpeg',
+        [
+          '-v',
+          'error',
+          '-i',
+          'pipe:0',
+          '-frames:v',
+          '1',
+          '-q:v',
+          '3',
+          '-f',
+          'image2pipe',
+          '-vcodec',
+          'mjpeg',
+          'pipe:1',
+        ],
+        { stdio: ['pipe', 'pipe', 'ignore'] },
+      );
+
+      const chunks: Buffer[] = [];
+      let total = 0;
+      const timer = setTimeout(() => {
+        child.kill('SIGKILL');
+        finish(imageBuf);
+      }, 4000);
+
+      child.stdout.on('data', (chunk: Buffer) => {
+        total += chunk.length;
+        if (total <= 5 * 1024 * 1024) {
+          chunks.push(chunk);
+        }
+      });
+
+      child.on('error', () => {
+        clearTimeout(timer);
+        finish(imageBuf);
+      });
+
+      child.on('close', (code) => {
+        clearTimeout(timer);
+        if (code === 0 && chunks.length > 0) {
+          finish(Buffer.concat(chunks));
+        } else {
+          finish(imageBuf);
+        }
+      });
+
+      child.stdin.on('error', () => {
+        // Ignore EPIPE if ffmpeg exits early
+      });
+      child.stdin.end(imageBuf);
+    } catch {
+      finish(imageBuf);
+    }
+  });
+}
+
+/**
  * Generates a small JPEG thumbnail (base64) via system ffmpeg so Baileys skips its
  * optional sharp/jimp dependency (avoiding "No image processing library available" warnings
  * and keeping Termux ARM64 free of C++ native addons). Falls back to '' cleanly.
@@ -429,9 +506,10 @@ export class WhatsAppBotClient {
             this.trackSentId(sent?.key?.id, sent);
           },
           sendGroupImage: async (targetChatId, image, caption) => {
-            const jpegThumbnail = await buildJpegThumbnailBase64(image);
+            const safePhoto = await ensureWhatsAppPhotoBuffer(image);
+            const jpegThumbnail = await buildJpegThumbnailBase64(safePhoto);
             const sent = await sock.sendMessage(targetChatId, {
-              image,
+              image: safePhoto,
               caption,
               jpegThumbnail,
             });
@@ -677,10 +755,11 @@ export class WhatsAppBotClient {
             this.trackSentId(sent?.key?.id);
           },
           replyImage: async (image, caption, mentions) => {
-            const jpegThumbnail = await buildJpegThumbnailBase64(image);
+            const safePhoto = await ensureWhatsAppPhotoBuffer(image);
+            const jpegThumbnail = await buildJpegThumbnailBase64(safePhoto);
             const sent = await sock.sendMessage(
               chatId,
-              { image, caption, mentions, jpegThumbnail },
+              { image: safePhoto, caption, mentions, jpegThumbnail },
               { quoted: rawMsg },
             );
             const sentId = sent?.key?.id ?? null;

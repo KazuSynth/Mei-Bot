@@ -228,6 +228,13 @@ async function main(): Promise<void> {
   });
 
   await client.start();
+  // One-time non-blocking recalibration of cached/owned card rarities (protagonist floor + community popularity)
+  void gachaService.refreshCachedCardRarities().catch((err) => {
+    logger.warn(
+      { err: err instanceof Error ? err.message : String(err) },
+      'Background card rarity refresh failed',
+    );
+  });
   void closeListeners;
 }
 

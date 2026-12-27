@@ -5,6 +5,7 @@ import type { AuthService } from '../security/auth-service.ts';
 import { extractUrlFromArgs, VideoPlatform } from '../security/url-validator.ts';
 import {
   formatDurationCompact,
+  GACHA_CPAY_COST,
   GACHA_MAX_ROLLS,
   getRarityInfo,
   MEI_BOT_PLAYER_ID,
@@ -12,14 +13,19 @@ import {
   type GachaService,
 } from '../services/gacha-service.ts';
 import type { GeminiChatService } from '../services/gemini-service.ts';
-import { parseMeiAiActions, type MeiAiAction } from '../services/mei-actions.ts';
+import {
+  isAdminAiAction,
+  isCardOrBotTopic,
+  parseMeiAiActions,
+  type MeiAiAction,
+} from '../services/mei-actions.ts';
 import type { MeiAutonomousPlayer } from '../services/mei-autonomous-player.ts';
 import { MEI_MESSAGES } from '../services/mei-persona.ts';
 import type { StickerService } from '../services/sticker-service.ts';
 import type { VideoDownloaderService } from '../services/video-downloader.ts';
 import { SlidingWindowLimiter } from '../utils/concurrency.ts';
 import { AppError } from '../utils/errors.ts';
-import { CommandName, parseCommand } from './command-parser.ts';
+import { CommandName, parseCommand, parseFlexibleDurationMs } from './command-parser.ts';
 
 export type IncomingMediaSlot = 'none' | 'image' | 'video' | 'audio';
 
@@ -182,13 +188,15 @@ export class MessageRouter {
   async handleMessage(msg: IncomingBotMessage): Promise<void> {
     const command = parseCommand(msg.text);
 
-    // 1) `.admin`, `.ls`, `.iaoff`, `.iaon`, `.nocd` are allowed for verified admins from ANY chat (even before `.start`)
+    // 1) `.admin`, `.ls`, `.iaoff`, `.iaon`, `.nocd`, `.ban`, `.unban` are allowed for verified admins from ANY chat
     if (
       command?.name === CommandName.Admin ||
       command?.name === CommandName.Ls ||
       command?.name === CommandName.IaOff ||
       command?.name === CommandName.IaOn ||
-      command?.name === CommandName.NoCd
+      command?.name === CommandName.NoCd ||
+      command?.name === CommandName.Ban ||
+      command?.name === CommandName.Unban
     ) {
       const isAdmin = this.auth.isAdmin(msg.senderId, msg.isFromBotAccount, msg.senderAltId);
       if (!isAdmin) {
@@ -204,6 +212,10 @@ export class MessageRouter {
           await this.handleGlobalAiToggle(msg, true);
         } else if (command.name === CommandName.NoCd) {
           await this.handleGachaNoCdToggle(msg, command.args);
+        } else if (command.name === CommandName.Ban) {
+          await this.handleFlexibleBanCommand(msg, command.args);
+        } else if (command.name === CommandName.Unban) {
+          await this.handleUnbanCommand(msg, command.args);
         } else if (command.name === CommandName.Ls) {
           await msg.replyText(this.buildUsersListPanel());
         } else {
@@ -393,7 +405,7 @@ export class MessageRouter {
     }
 
     if (['borraruser', 'deluser', 'rmuser', 'eliminaruser', 'quitaruser'].includes(sub)) {
-      const target = this.resolveRegisteredUserTarget(msg, targetArg);
+      const target = await this.resolveRegisteredUserTarget(msg, targetArg);
       if (!target) {
         await msg.replyText(
           'Indica que usuario borrar: `.admin borraruser <nº | username | telefono>` (usa `.ls` para ver la lista).',
@@ -422,52 +434,18 @@ export class MessageRouter {
       return;
     }
 
-    if (['ban30', 'ban30m', 'banuser', 'tempban', 'mute'].includes(sub)) {
-      const target = this.resolveRegisteredUserTarget(msg, targetArg);
-      if (!target) {
-        await msg.replyText(
-          'Indica a que usuario banear 30 min: `.admin ban30 <nº | username | telefono>` (usa `.ls` para ver la lista).',
-        );
-        return;
-      }
-
-      const isPrincipal = this.auth.isPrincipalAdmin(
-        msg.senderId,
-        msg.isFromBotAccount,
-        msg.senderAltId,
-      );
-      if (!isPrincipal && this.auth.isPrincipalTarget(target.userId)) {
-        await msg.replyText('No puedes banear al admin principal.');
-        return;
-      }
-
-      this.gemini.banUserTemporarily(target.userId, TEMP_BAN_DURATION_MS, msg.senderId);
-      if (/^\d{7,15}$/.test(target.userId)) {
-        this.gemini.endChat(`${target.userId}@s.whatsapp.net`);
-      }
-      await msg.replyText(
-        `Listo, *${target.label}* (${formatUserIdLabel(target.userId)}) quedo baneado del bot por *30 minutos*.`,
-      );
+    if (sub === 'ban') {
+      await this.handleFlexibleBanCommand(msg, targetArg);
       return;
     }
 
-    if (['unbanuser', 'desbanear', 'unban30', 'unmute'].includes(sub)) {
-      const target = this.resolveRegisteredUserTarget(msg, targetArg);
-      if (!target) {
-        await msg.replyText(
-          'Indica a que usuario desbanear: `.admin unbanuser <nº | username | telefono>`.',
-        );
-        return;
-      }
+    if (['ban30', 'ban30m', 'banuser', 'tempban', 'mute'].includes(sub)) {
+      await this.handleFlexibleBanCommand(msg, targetArg, TEMP_BAN_DURATION_MS);
+      return;
+    }
 
-      const removed = this.gemini.unbanUser(target.userId);
-      if (!removed) {
-        await msg.replyText(`*${target.label}* no tenia baneo temporal activo.`);
-        return;
-      }
-      await msg.replyText(
-        `Listo, quite el baneo temporal de *${target.label}* (${formatUserIdLabel(target.userId)}).`,
-      );
+    if (['unban', 'unbanuser', 'desbanear', 'unban30', 'unmute'].includes(sub)) {
+      await this.handleUnbanCommand(msg, targetArg);
       return;
     }
 
@@ -486,7 +464,7 @@ export class MessageRouter {
       return;
     }
 
-    if (['quitar', 'ban', 'block', 'revoke', 'eliminar', 'remove'].includes(sub)) {
+    if (['quitar', 'block', 'revoke', 'eliminar', 'remove'].includes(sub)) {
       const targetJid = this.resolveRevokeTarget(msg, targetArg);
       if (!targetJid) {
         await msg.replyText(
@@ -626,52 +604,153 @@ export class MessageRouter {
     await msg.replyText(await this.buildAdminPanel(msg));
   }
 
-  private resolveRegisteredUserTarget(
+  private async handleFlexibleBanCommand(
+    msg: IncomingBotMessage,
+    rawArgs: string,
+    defaultDurationMs?: number,
+  ): Promise<void> {
+    const trimmed = rawArgs.trim();
+    let targetToken = '';
+    let durationMs: number | null = defaultDurationMs ?? null;
+
+    if (!defaultDurationMs) {
+      const tokens = trimmed.split(/\s+/).filter(Boolean);
+      if (tokens.length === 0) {
+        await msg.replyText(
+          'Uso: `.ban @usuario <tiempo>` (ej: `.ban @usuario 15m`, `.ban Juan 2h`, `.ban 1 1d`, o responde un mensaje con `.ban 30m`).',
+        );
+        return;
+      }
+
+      const wholeDuration = parseFlexibleDurationMs(trimmed);
+      if (wholeDuration !== null && msg.quotedSenderId && this.pickNonBotMentionJid(msg) === null) {
+        durationMs = wholeDuration;
+        targetToken = '';
+      } else {
+        if (tokens.length >= 3) {
+          const lastTwo = `${tokens[tokens.length - 2]} ${tokens[tokens.length - 1]}`;
+          const parsedTwo = parseFlexibleDurationMs(lastTwo);
+          if (parsedTwo !== null) {
+            durationMs = parsedTwo;
+            targetToken = tokens.slice(0, -2).join(' ');
+          }
+        }
+        if (durationMs === null && tokens.length >= 2) {
+          const lastOne = tokens[tokens.length - 1]!;
+          const parsedOne = parseFlexibleDurationMs(lastOne);
+          if (parsedOne !== null) {
+            durationMs = parsedOne;
+            targetToken = tokens.slice(0, -1).join(' ');
+          }
+        }
+        if (durationMs === null) {
+          await msg.replyText(
+            'Indica también el tiempo del ban (ej: `.ban @usuario 15m`, `.ban Juan 2h`, `.ban @usuario 1d`).',
+          );
+          return;
+        }
+      }
+    } else {
+      targetToken = trimmed;
+    }
+
+    const target = await this.resolveRegisteredUserTarget(msg, targetToken);
+    if (!target) {
+      await msg.replyText(
+        'No pude identificar al usuario a banear. Menciónalo en el grupo con `@usuario`, responde a su mensaje o usa su username / nº de `.ls`.',
+      );
+      return;
+    }
+
+    const isPrincipal = this.auth.isPrincipalAdmin(
+      msg.senderId,
+      msg.isFromBotAccount,
+      msg.senderAltId,
+    );
+    if (!isPrincipal && this.auth.isPrincipalTarget(target.userId)) {
+      await msg.replyText('No puedes banear al admin principal.');
+      return;
+    }
+
+    const finalDurationMs = durationMs ?? TEMP_BAN_DURATION_MS;
+    this.gemini.banUserTemporarily(target.userId, finalDurationMs, msg.senderId);
+    if (/^\d{7,15}$/.test(target.userId)) {
+      this.gemini.endChat(`${target.userId}@s.whatsapp.net`);
+    }
+    await msg.replyText(
+      `🚫 Listo, *${target.label}* (${formatUserIdLabel(target.userId)}) quedó baneado del bot por *${formatDurationCompact(finalDurationMs)}*.`,
+    );
+  }
+
+  private async handleUnbanCommand(msg: IncomingBotMessage, targetArg: string): Promise<void> {
+    const target = await this.resolveRegisteredUserTarget(msg, targetArg);
+    if (!target) {
+      await msg.replyText(
+        'Indica a qué usuario desbanear: `.unban <@usuario | username | nº | teléfono>` (o responde a su mensaje).',
+      );
+      return;
+    }
+
+    const removed = this.gemini.unbanUser(target.userId);
+    if (!removed) {
+      await msg.replyText(`*${target.label}* no tenía baneo temporal activo.`);
+      return;
+    }
+    await msg.replyText(
+      `✅ Listo, quité el baneo de *${target.label}* (${formatUserIdLabel(target.userId)}).`,
+    );
+  }
+
+  private async resolveRegisteredUserTarget(
     msg: IncomingBotMessage,
     targetArg: string,
-  ): { userId: string; label: string } | null {
+  ): Promise<{ userId: string; label: string } | null> {
     const users = this.gemini.listRegisteredUsers();
     const trimmed = targetArg.trim();
+    const cleanToken = trimmed.replace(/^@/, '').trim();
 
-    // 1) Explicit numeric index from `.ls` list (1..N)
-    if (/^\d{1,4}$/.test(trimmed)) {
-      const idx = Number.parseInt(trimmed, 10) - 1;
+    if (/^\d{1,4}$/.test(cleanToken)) {
+      const idx = Number.parseInt(cleanToken, 10) - 1;
       const found = users[idx];
       if (found) {
         return { userId: found.userId, label: found.username };
       }
     }
 
-    // 2) Registered username (case-insensitive)
-    if (trimmed && !trimmed.includes('@') && !/^\+?\d{7,15}$/.test(trimmed)) {
-      const byName = this.gemini.findUserByUsername(trimmed);
+    const nonBotMention = this.pickNonBotMentionJid(msg);
+    if (nonBotMention) {
+      let canonical = normalizeCanonicalUserId(nonBotMention);
+      if (msg.isGroup && msg.resolveGroupParticipantPhone) {
+        const resolved = await msg.resolveGroupParticipantPhone(msg.chatId, nonBotMention);
+        if (resolved) {
+          canonical = resolved;
+        }
+      }
+      const registered = this.gemini.getRegisteredUsername(canonical);
+      return { userId: canonical, label: registered ?? formatUserIdLabel(canonical) };
+    }
+
+    if (cleanToken && !cleanToken.includes('@') && !/^\+?\d{7,15}$/.test(cleanToken)) {
+      const byName = this.gemini.findUserByUsername(cleanToken);
       if (byName) {
         return { userId: byName.userId, label: byName.username };
       }
     }
 
-    // 3) Mentioned user (excluding bot itself)
-    const botSet = new Set(msg.botMentionTokens);
-    const nonBotMention = msg.mentionedJids.find((j) => {
-      const u = (j.split(':')[0] ?? j).split('@')[0] ?? j;
-      return !botSet.has(u);
-    });
-    if (nonBotMention) {
-      const canonical = normalizeCanonicalUserId(nonBotMention);
-      const registered = this.gemini.getRegisteredUsername(canonical);
-      return { userId: canonical, label: registered ?? formatUserIdLabel(canonical) };
-    }
-
-    // 4) Direct phone number (7-15 digits)
-    const digits = trimmed.replace(/[^\d]/g, '');
+    const digits = cleanToken.replace(/[^\d]/g, '');
     if (digits.length >= 7 && digits.length <= 15) {
       const registered = this.gemini.getRegisteredUsername(digits);
       return { userId: digits, label: registered ?? `+${digits}` };
     }
 
-    // 5) Replied message sender
     if (!trimmed && msg.quotedSenderId) {
-      const canonical = normalizeCanonicalUserId(msg.quotedSenderId);
+      let canonical = normalizeCanonicalUserId(msg.quotedSenderId);
+      if (msg.isGroup && msg.resolveGroupParticipantPhone) {
+        const resolved = await msg.resolveGroupParticipantPhone(msg.chatId, msg.quotedSenderId);
+        if (resolved) {
+          canonical = resolved;
+        }
+      }
       const registered = this.gemini.getRegisteredUsername(canonical);
       return { userId: canonical, label: registered ?? formatUserIdLabel(canonical) };
     }
@@ -711,8 +790,8 @@ export class MessageRouter {
       '',
       '📌 *Acciones sobre usuarios:*',
       '• `.admin borraruser <nº | username | teléfono>` — Borra el username y quita su permiso de IA.',
-      '• `.admin ban30 <nº | username | teléfono>` — Banea del bot por *30 minutos*.',
-      '• `.admin unbanuser <nº | username | teléfono>` — Quita el baneo temporal antes de tiempo.',
+      '• `.ban <@usuario | username | nº | teléfono> <tiempo>` — Banea del bot por el tiempo que elijas (ej. `15m`, `2h`, `1d`).',
+      '• `.unban <@usuario | username | nº | teléfono>` — Quita el baneo temporal antes de tiempo.',
     ].join('\n');
   }
 
@@ -866,9 +945,10 @@ export class MessageRouter {
       `👥 *Usuarios registrados:* ${registeredUsers.length}`,
       '',
       '📌 *Acciones:*',
-      '• `.ls` (o `.admin ls`) — Lista usuarios registrados para borrar su user o banear 30 min.',
+      '• `.ls` (o `.admin ls`) — Lista usuarios registrados para borrar su user o banear.',
       '• `.admin borraruser <nº | username | teléfono>` — Borra un user registrado.',
-      '• `.admin ban30 <nº | username | teléfono>` — Banea a un usuario del bot por 30 minutos.',
+      '• `.ban <@usuario | username | nº | tel> <tiempo>` — Banea a un usuario por el tiempo elegido (`15m`, `2h`, `1d`).',
+      '• `.unban <@usuario | username | nº | tel>` — Quita un baneo temporal.',
       '• `.iaoff` / `.iaon` — Detiene o reactiva la IA en todos los chats y grupos.',
       '• `.nocd [on|off]` (o `.admin nocd`) — Activa/desactiva modo sin cooldown en cartas para testear.',
       '• `.admin quitar <nº | teléfono | @mención>` — Quita permisos y bloquea `.start` (si es grupo, Mei se sale sola).',
@@ -1033,8 +1113,24 @@ export class MessageRouter {
         await this.handleGachaClaimCommand(msg);
         return;
 
+      case CommandName.ClaimPay:
+        await this.handleGachaClaimPayCommand(msg);
+        return;
+
       case CommandName.Cooldown:
         await this.handleGachaCooldownCommand(msg);
+        return;
+
+      case CommandName.SearchAnime:
+        await this.handleGachaSearchSeriesCommand(msg, args, 'ANIME');
+        return;
+
+      case CommandName.SearchManga:
+        await this.handleGachaSearchSeriesCommand(msg, args, 'MANGA');
+        return;
+
+      case CommandName.SearchGame:
+        await this.handleGachaSearchSeriesCommand(msg, args, 'GAME');
         return;
 
       case CommandName.Inventory:
@@ -1067,6 +1163,8 @@ export class MessageRouter {
       case CommandName.IaOff:
       case CommandName.IaOn:
       case CommandName.NoCd:
+      case CommandName.Ban:
+      case CommandName.Unban:
         return;
     }
   }
@@ -1337,43 +1435,59 @@ export class MessageRouter {
     }
   }
 
-  private buildMeiLiveBotContext(chatId: string, isGroup: boolean): string | undefined {
-    if (!isGroup || !this.gacha) {
-      return undefined;
-    }
+  private buildMeiLiveBotContext(
+    msg: IncomingBotMessage,
+    prompt: string,
+    isAdminSpeaker: boolean,
+  ): string | undefined {
+    const parts: string[] = [];
 
-    const cd = this.gacha.getCooldownStatus(chatId, MEI_BOT_PLAYER_ID);
-    const inv = this.gacha.getInventory(chatId, MEI_BOT_PLAYER_ID);
-    const activeDrops = this.gacha.listActiveDropsInChat(chatId, MEI_BOT_PLAYER_ID);
-    const pendingTrade = this.gacha.getPendingTradeFor(chatId, MEI_BOT_PLAYER_ID);
-    const pendingSale = this.gacha.getPendingSaleFor(chatId, MEI_BOT_PLAYER_ID);
-
-    const parts: string[] = [
-      '[Estado actual del juego de cartas de Mei en este grupo]',
-      `Tus tiradas (.r): ${cd.rollsLeft}/${cd.maxRolls}${cd.rollsLeft < cd.maxRolls ? ` (recarga en ${formatDurationCompact(cd.rollResetInMs)})` : ' (listas)'}. Reclamar (.c): ${cd.claimReady ? 'listo' : `en enfriamiento (${formatDurationCompact(cd.claimRetryAfterMs)})`}.`,
-      `Tu coleccion aqui: ${inv.totalCards} carta(s), ${inv.coins} monedas.${inv.items.length > 0 ? ` Cartas: ${inv.items.slice(0, 8).map((i) => `#${i.slot} ${i.card.name} (${i.card.rarity})`).join(', ')}.` : ''}`,
-    ];
-
-    if (activeDrops.length > 0) {
-      const top = activeDrops[0]!;
-      const statusText = top.isProtectedForClaimer
-        ? 'protegida (esperando 2 min)'
-        : 'disponible para reclamar';
-      parts.push(`Carta activa en mesa: ${top.card.name} (${top.card.rarity}, ${statusText}).`);
-    }
-    if (pendingTrade) {
-      const proposer = this.gemini.getRegisteredUsername(pendingTrade.proposerPhone) ?? 'Alguien';
+    if (isAdminSpeaker) {
       parts.push(
-        `Oferta de intercambio pendiente para ti: ${proposer} ofrece ${pendingTrade.proposerCard.name} (${pendingTrade.proposerCard.rarity}) por tu ${pendingTrade.targetCard.name} (${pendingTrade.targetCard.rarity}). Puedes usar [[ACTION:ACCEPT]] si te conviene.`,
+        '[Permisos: Quien te habla ES tu admin autorizado. Puedes ejecutar ordenes de admin (ADMIN_BAN, ADMIN_UNBAN, ADMIN_DELUSER, ADMIN_NOCD, ADMIN_LS, ADMIN_IAOFF, ADMIN_REVOKE_CHAT) si te lo pide.]',
       );
     }
-    if (pendingSale) {
-      const seller = this.gemini.getRegisteredUsername(pendingSale.sellerPhone) ?? 'Alguien';
-      parts.push(
-        `Oferta de venta pendiente para ti: ${seller} te vende ${pendingSale.card.name} (${pendingSale.card.rarity}) por ${pendingSale.price} monedas (tienes ${inv.coins}). Puedes usar [[ACTION:ACCEPT]] si quieres comprarla.`,
-      );
+
+    if (msg.isGroup && this.gacha) {
+      const pendingTrade = this.gacha.getPendingTradeFor(msg.chatId, MEI_BOT_PLAYER_ID);
+      const pendingSale = this.gacha.getPendingSaleFor(msg.chatId, MEI_BOT_PLAYER_ID);
+      const includeCardContext =
+        isCardOrBotTopic(prompt) || Boolean(pendingTrade) || Boolean(pendingSale);
+
+      if (includeCardContext) {
+        const cd = this.gacha.getCooldownStatus(msg.chatId, MEI_BOT_PLAYER_ID);
+        const inv = this.gacha.getInventory(msg.chatId, MEI_BOT_PLAYER_ID);
+        const activeDrops = this.gacha.listActiveDropsInChat(msg.chatId, MEI_BOT_PLAYER_ID);
+
+        parts.push(
+          '[Estado actual del juego de cartas de Mei en este grupo]',
+          `Tus tiradas (.r): ${cd.noCdMode ? 'ilimitadas (modo nocd)' : `${cd.rollsLeft}/${cd.maxRolls}${cd.rollsLeft < cd.maxRolls ? ` (recarga en ${formatDurationCompact(cd.rollResetInMs)})` : ' (listas)'}`}. Reclamar gratis (.c): ${cd.claimReady ? 'listo' : `en enfriamiento (${formatDurationCompact(cd.claimRetryAfterMs)})`}. Reclamar sin CD (.cpay): cuesta ${GACHA_CPAY_COST} monedas.`,
+          `Tu coleccion aqui: ${inv.totalCards} carta(s), ${inv.coins} monedas.${inv.items.length > 0 ? ` Cartas: ${inv.items.slice(0, 8).map((i) => `#${i.slot} ${i.card.name} (${i.card.rarity})`).join(', ')}.` : ''}`,
+        );
+
+        if (activeDrops.length > 0) {
+          const top = activeDrops[0]!;
+          const statusText = top.isProtectedForClaimer
+            ? 'protegida (esperando 2 min)'
+            : 'disponible para reclamar';
+          parts.push(`Carta activa en mesa: ${top.card.name} (${top.card.rarity}, ${statusText}).`);
+        }
+        if (pendingTrade) {
+          const proposer = this.gemini.getRegisteredUsername(pendingTrade.proposerPhone) ?? 'Alguien';
+          parts.push(
+            `Oferta de intercambio pendiente para ti: ${proposer} ofrece ${pendingTrade.proposerCard.name} (${pendingTrade.proposerCard.rarity}) por tu ${pendingTrade.targetCard.name} (${pendingTrade.targetCard.rarity}).`,
+          );
+        }
+        if (pendingSale) {
+          const seller = this.gemini.getRegisteredUsername(pendingSale.sellerPhone) ?? 'Alguien';
+          parts.push(
+            `Oferta de venta pendiente para ti: ${seller} te vende ${pendingSale.card.name} (${pendingSale.card.rarity}) por ${pendingSale.price} monedas (tienes ${inv.coins}).`,
+          );
+        }
+      }
     }
-    return parts.join('\n');
+
+    return parts.length > 0 ? parts.join('\n') : undefined;
   }
 
   private async runGeminiTurn(msg: IncomingBotMessage, prompt: string): Promise<void> {
@@ -1382,7 +1496,12 @@ export class MessageRouter {
     }
     await msg.sendTyping(true);
     try {
-      const liveContext = this.buildMeiLiveBotContext(msg.chatId, msg.isGroup);
+      const isAdminSpeaker = this.auth.isAdmin(
+        msg.senderId,
+        msg.isFromBotAccount,
+        msg.senderAltId,
+      );
+      const liveContext = this.buildMeiLiveBotContext(msg, prompt, isAdminSpeaker);
       const rawReply = await this.gemini.sendMessage(
         msg.chatId,
         prompt,
@@ -1401,7 +1520,7 @@ export class MessageRouter {
       }
       for (const action of parsed.actions) {
         try {
-          await this.executeMeiAiAction(msg, action);
+          await this.executeMeiAiAction(msg, action, isAdminSpeaker);
         } catch (actionErr) {
           this.logger.warn(
             {
@@ -1418,7 +1537,52 @@ export class MessageRouter {
     }
   }
 
-  private async executeMeiAiAction(msg: IncomingBotMessage, action: MeiAiAction): Promise<void> {
+  private async executeMeiAiAction(
+    msg: IncomingBotMessage,
+    action: MeiAiAction,
+    isAdminSpeaker: boolean,
+  ): Promise<void> {
+    if (isAdminAiAction(action)) {
+      if (!isAdminSpeaker) {
+        this.logger.warn(
+          { chatId: msg.chatId, sender: msg.senderId, action: action.type },
+          'Blocked unauthorized admin AI action requested by non-admin',
+        );
+        return;
+      }
+
+      switch (action.type) {
+        case 'admin_ban':
+          await msg.sendMessageToChat(msg.chatId, `.ban ${action.target} ${action.duration}`);
+          await this.handleFlexibleBanCommand(msg, `${action.target} ${action.duration}`);
+          return;
+        case 'admin_unban':
+          await msg.sendMessageToChat(msg.chatId, `.unban ${action.target}`);
+          await this.handleUnbanCommand(msg, action.target);
+          return;
+        case 'admin_deluser':
+          await msg.sendMessageToChat(msg.chatId, `.admin borraruser ${action.target}`);
+          await this.handleAdminCommand(msg, `borraruser ${action.target}`);
+          return;
+        case 'admin_nocd':
+          await msg.sendMessageToChat(msg.chatId, `.nocd ${action.enabled ? 'on' : 'off'}`);
+          await this.handleGachaNoCdToggle(msg, action.enabled ? 'on' : 'off');
+          return;
+        case 'admin_ls':
+          await msg.sendMessageToChat(msg.chatId, '.ls');
+          await msg.replyText(this.buildUsersListPanel());
+          return;
+        case 'admin_iaoff':
+          await msg.sendMessageToChat(msg.chatId, '.iaoff');
+          await this.handleGlobalAiToggle(msg, false);
+          return;
+        case 'admin_revoke_chat':
+          await msg.sendMessageToChat(msg.chatId, '.admin quitar');
+          await this.handleAdminCommand(msg, 'quitar');
+          return;
+      }
+    }
+
     if (action.type === 'help') {
       await msg.sendMessageToChat(msg.chatId, '.help');
       await this.handleHelpCommand(msg);
@@ -1434,13 +1598,50 @@ export class MessageRouter {
     }
 
     switch (action.type) {
+      case 'search_anime':
+        await msg.sendMessageToChat(msg.chatId, `.anime ${action.query}`);
+        await this.handleGachaSearchSeriesCommand(msg, action.query, 'ANIME');
+        return;
+
+      case 'search_manga':
+        await msg.sendMessageToChat(msg.chatId, `.manga ${action.query}`);
+        await this.handleGachaSearchSeriesCommand(msg, action.query, 'MANGA');
+        return;
+
+      case 'search_game':
+        await msg.sendMessageToChat(msg.chatId, `.juego ${action.query}`);
+        await this.handleGachaSearchSeriesCommand(msg, action.query, 'GAME');
+        return;
+
+      case 'cpay': {
+        const targetMessageId =
+          msg.quotedMessageId ??
+          this.gacha.getLatestClaimableDrop(msg.chatId, MEI_BOT_PLAYER_ID)?.messageId;
+        if (!targetMessageId) {
+          return;
+        }
+        await msg.sendMessageToChat(msg.chatId, '.cpay', targetMessageId);
+        const outcome = this.gacha.claimDropPaid({
+          messageId: targetMessageId,
+          chatId: msg.chatId,
+          claimerPhone: MEI_BOT_PLAYER_ID,
+        });
+        if (outcome.status === 'claimed') {
+          const rarity = getRarityInfo(outcome.card.rarity);
+          await msg.replyText(
+            `💸 *Mei* usó \`.cpay\` (-${outcome.cost} 🪙) y reclamó a ${rarity.emoji} *${outcome.card.name}* (*${rarity.label}*)! Saldo Mei: *${outcome.remainingCoins.toLocaleString('en-US')} 🪙*.`,
+          );
+        }
+        return;
+      }
+
       case 'play': {
         if (this.autonomousPlayer) {
           await this.autonomousPlayer.runAutonomousTurn(
             msg.chatId,
             {
-              sendGroupText: async (targetChatId, body) => {
-                await msg.sendMessageToChat(targetChatId, body);
+              sendGroupText: async (targetChatId, body, quotedId) => {
+                await msg.sendMessageToChat(targetChatId, body, quotedId);
               },
               sendGroupImage: async (_targetChatId, image, caption) => {
                 const id = await msg.replyImage(image, caption);
@@ -1451,42 +1652,51 @@ export class MessageRouter {
           );
           return;
         }
-        // Fallback to single roll if autonomousPlayer wasn't injected
-        await this.executeMeiAiAction(msg, { type: 'roll' });
+        await this.executeMeiAiAction(msg, { type: 'roll' }, isAdminSpeaker);
         return;
       }
 
       case 'roll': {
         await msg.sendMessageToChat(msg.chatId, '.r');
-        const outcome = await this.gacha.rollCard(msg.chatId, MEI_BOT_PLAYER_ID);
-        if (outcome.status === 'no_rolls') {
+        const cd = this.gacha.getCooldownStatus(msg.chatId, MEI_BOT_PLAYER_ID);
+        const rollsToDo = cd.noCdMode ? GACHA_MAX_ROLLS : Math.min(GACHA_MAX_ROLLS, cd.rollsLeft);
+        if (rollsToDo <= 0) {
           await msg.replyText(
-            `🎲 Ya me gasté mis *${GACHA_MAX_ROLLS} tiradas* aquí. Me recargan en *${formatDurationCompact(outcome.nextResetInMs)}*.`,
+            `🎲 Ya me gasté mis *${GACHA_MAX_ROLLS} tiradas* aquí. Me recargan en *${formatDurationCompact(cd.rollResetInMs)}*.`,
           );
           return;
         }
-        const rarity = getRarityInfo(outcome.card.rarity);
-        const rollFooter = this.gacha.isNoCdMode()
-          ? '🎲 Tirada de *Mei* · ⚡ *Sin CD (test)*'
-          : `🎲 Tirada de *Mei* (${outcome.rollsLeft}/${GACHA_MAX_ROLLS} restantes · recarga en ${formatDurationCompact(outcome.nextResetInMs)})`;
-        const caption = [
-          `✨ *${outcome.card.name}*`,
-          ...(outcome.card.animeTitle ? [`📺 *Obra:* ${outcome.card.animeTitle}`] : []),
-          `${rarity.emoji} *Rareza:* ${rarity.label}`,
-          `❤️ *Favoritos:* ${outcome.card.favorites.toLocaleString('en-US')}`,
-          `🪙 *Valor:* ${outcome.card.value.toLocaleString('en-US')} monedas`,
-          '',
-          'Responde a esta foto con `.c` para reclamarla (2 min de protección para *Mei*, expira en 30 min).',
-          rollFooter,
-        ].join('\n');
-        const sentMsgId = await msg.replyImage(outcome.imageBuffer, caption);
-        if (typeof sentMsgId === 'string' && sentMsgId.length > 0) {
-          this.gacha.registerActiveDrop({
-            messageId: sentMsgId,
-            chatId: msg.chatId,
-            card: outcome.card,
-            rollerPhone: MEI_BOT_PLAYER_ID,
-          });
+
+        const seenInBatch = new Set<number>();
+        for (let i = 0; i < rollsToDo; i += 1) {
+          const outcome = await this.gacha.rollCard(msg.chatId, MEI_BOT_PLAYER_ID, seenInBatch);
+          if (outcome.status !== 'rolled') {
+            break;
+          }
+          seenInBatch.add(outcome.card.malId);
+          const rarity = getRarityInfo(outcome.card.rarity);
+          const rollFooter = this.gacha.isNoCdMode()
+            ? `🎲 Tirada *${i + 1}/${rollsToDo}* de *Mei* · ⚡ *Sin CD (test)*`
+            : `🎲 Tirada *${i + 1}/${rollsToDo}* de *Mei* (${outcome.rollsLeft}/${GACHA_MAX_ROLLS} restantes · recarga en ${formatDurationCompact(outcome.nextResetInMs)})`;
+          const caption = [
+            `✨ *${outcome.card.name}*`,
+            ...(outcome.card.animeTitle ? [`📺 *Obra:* ${outcome.card.animeTitle}`] : []),
+            `${rarity.emoji} *Rareza:* ${rarity.label}`,
+            `❤️ *Favoritos:* ${outcome.card.favorites.toLocaleString('en-US')}`,
+            `🪙 *Valor:* ${outcome.card.value.toLocaleString('en-US')} monedas`,
+            '',
+            'Responde a esta foto con `.c` para reclamarla (2 min de protección para *Mei*, expira en 30 min).',
+            rollFooter,
+          ].join('\n');
+          const sentMsgId = await msg.replyImage(outcome.imageBuffer, caption);
+          if (typeof sentMsgId === 'string' && sentMsgId.length > 0) {
+            this.gacha.registerActiveDrop({
+              messageId: sentMsgId,
+              chatId: msg.chatId,
+              card: outcome.card,
+              rollerPhone: MEI_BOT_PLAYER_ID,
+            });
+          }
         }
         return;
       }
@@ -1677,39 +1887,67 @@ export class MessageRouter {
 
     await msg.sendTyping(true);
     try {
-      const outcome = await this.gacha.rollCard(msg.chatId, canonicalUserId);
-      if (outcome.status === 'no_rolls') {
+      const cd = this.gacha.getCooldownStatus(msg.chatId, canonicalUserId);
+      const rollsToDo = cd.noCdMode ? GACHA_MAX_ROLLS : Math.min(GACHA_MAX_ROLLS, cd.rollsLeft);
+      if (rollsToDo <= 0) {
         await msg.replyText(
-          `🎲 *${username}*, ya gastaste tus *${GACHA_MAX_ROLLS} tiradas* en este grupo. Recargan en *${formatDurationCompact(outcome.nextResetInMs)}* (usa \`.cd\` para consultar).`,
+          `🎲 *${username}*, ya gastaste tus *${GACHA_MAX_ROLLS} tiradas* en este grupo. Recargan en *${formatDurationCompact(cd.rollResetInMs)}* (usa \`.cd\` para consultar).`,
         );
         return;
       }
 
-      const rarity = getRarityInfo(outcome.card.rarity);
-      const favsFormatted = outcome.card.favorites.toLocaleString('en-US');
-      const valueFormatted = outcome.card.value.toLocaleString('en-US');
+      const seenInBatch = new Set<number>();
+      let delivered = 0;
 
-      const lines = [
-        `✨ *${outcome.card.name}*`,
-        ...(outcome.card.animeTitle ? [`📺 *Obra:* ${outcome.card.animeTitle}`] : []),
-        `${rarity.emoji} *Rareza:* ${rarity.label}`,
-        `❤️ *Favoritos:* ${favsFormatted}`,
-        `🪙 *Valor:* ${valueFormatted} monedas`,
-        '',
-        `Responde a esta foto con \`.c\` para reclamarla (2 min de protección para *${username}*, expira en 30 min).`,
-        this.gacha.isNoCdMode()
-          ? '🎲 Tiradas: *∞ · Modo Admin Sin CD ⚡*'
-          : `🎲 Tiradas restantes: *${outcome.rollsLeft}/${GACHA_MAX_ROLLS}* · Recarga en ${formatDurationCompact(outcome.nextResetInMs)}`,
-      ];
+      for (let i = 0; i < rollsToDo; i += 1) {
+        try {
+          const outcome = await this.gacha.rollCard(msg.chatId, canonicalUserId, seenInBatch);
+          if (outcome.status === 'no_rolls') {
+            if (delivered === 0) {
+              await msg.replyText(
+                `🎲 *${username}*, ya gastaste tus *${GACHA_MAX_ROLLS} tiradas* en este grupo. Recargan en *${formatDurationCompact(outcome.nextResetInMs)}* (usa \`.cd\` para consultar).`,
+              );
+            }
+            break;
+          }
 
-      const sentMsgId = await msg.replyImage(outcome.imageBuffer, lines.join('\n'));
-      if (typeof sentMsgId === 'string' && sentMsgId.length > 0) {
-        this.gacha.registerActiveDrop({
-          messageId: sentMsgId,
-          chatId: msg.chatId,
-          card: outcome.card,
-          rollerPhone: canonicalUserId,
-        });
+          seenInBatch.add(outcome.card.malId);
+          const rarity = getRarityInfo(outcome.card.rarity);
+          const favsFormatted = outcome.card.favorites.toLocaleString('en-US');
+          const valueFormatted = outcome.card.value.toLocaleString('en-US');
+
+          const lines = [
+            `✨ *${outcome.card.name}*`,
+            ...(outcome.card.animeTitle ? [`📺 *Obra:* ${outcome.card.animeTitle}`] : []),
+            `${rarity.emoji} *Rareza:* ${rarity.label}`,
+            `❤️ *Favoritos:* ${favsFormatted}`,
+            `🪙 *Valor:* ${valueFormatted} monedas`,
+            '',
+            `Responde a esta foto con \`.c\` o \`.cpay\` para reclamarla (2 min de protección para *${username}*, expira en 30 min).`,
+            this.gacha.isNoCdMode()
+              ? `🎲 Tirada *${i + 1}/${rollsToDo}* · ⚡ *Modo Admin Sin CD*`
+              : `🎲 Tirada *${i + 1}/${rollsToDo}* · Restantes: *${outcome.rollsLeft}/${GACHA_MAX_ROLLS}* · Recarga en ${formatDurationCompact(outcome.nextResetInMs)}`,
+          ];
+
+          const sentMsgId = await msg.replyImage(outcome.imageBuffer, lines.join('\n'));
+          if (typeof sentMsgId === 'string' && sentMsgId.length > 0) {
+            this.gacha.registerActiveDrop({
+              messageId: sentMsgId,
+              chatId: msg.chatId,
+              card: outcome.card,
+              rollerPhone: canonicalUserId,
+            });
+          }
+          delivered += 1;
+        } catch (err) {
+          if (delivered === 0 && i === rollsToDo - 1) {
+            throw err;
+          }
+          this.logger.warn(
+            { chatId: msg.chatId, rollIndex: i + 1, err: err instanceof Error ? err.message : 'unknown' },
+            'Transient failure on one card inside 3-roll .r batch; continuing batch',
+          );
+        }
       }
     } finally {
       await msg.sendTyping(false);
@@ -1758,7 +1996,7 @@ export class MessageRouter {
         return;
       case 'cooldown':
         await msg.replyText(
-          `⏳ *${username}*, solo puedes reclamar *1 carta cada 15 minutos*. Te faltan *${formatDurationCompact(outcome.retryAfterMs)}* (usa \`.cd\` para ver tus tiempos).`,
+          `⏳ *${username}*, solo puedes reclamar gratis *1 carta cada 15 minutos*. Te faltan *${formatDurationCompact(outcome.retryAfterMs)}* (o responde con \`.cpay\` para reclamar ya por *${GACHA_CPAY_COST} 🪙*).`,
         );
         return;
       case 'claimed': {
@@ -1768,6 +2006,149 @@ export class MessageRouter {
         );
         return;
       }
+    }
+  }
+
+  private async handleGachaClaimPayCommand(msg: IncomingBotMessage): Promise<void> {
+    if (!this.gacha) {
+      await msg.replyText('El minijuego de cartas no esta activado en esta instancia.');
+      return;
+    }
+    if (!msg.isGroup) {
+      await msg.replyText('🃏 El sistema de cartas solo funciona dentro de grupos.');
+      return;
+    }
+
+    if (!msg.quotedMessageId) {
+      await msg.replyText(
+        `💸 Responde directamente a la foto de una carta tirada con \`.r\` usando \`.cpay\` para reclamarla sin cooldown por *${GACHA_CPAY_COST} monedas*.`,
+      );
+      return;
+    }
+
+    const canonicalUserId = normalizeCanonicalUserId(msg.senderId, msg.senderAltId);
+    const username = this.gemini.getRegisteredUsername(msg.senderId, msg.senderAltId) ?? 'Usuario';
+
+    const outcome = this.gacha.claimDropPaid({
+      messageId: msg.quotedMessageId,
+      chatId: msg.chatId,
+      claimerPhone: canonicalUserId,
+    });
+
+    switch (outcome.status) {
+      case 'not_found':
+        await msg.replyText('Esa no es una carta activa para reclamar (o ya expiró hace rato).');
+        return;
+      case 'expired':
+        await msg.replyText('⏱️ Demasiado tarde, esa carta expiró tras 30 minutos sin reclamarse.');
+        return;
+      case 'already_claimed':
+      case 'already_owned_in_group':
+        await msg.replyText('😅 Te ganaron: esa carta ya pertenece a alguien en este grupo (no se repiten).');
+        return;
+      case 'roller_protected':
+        await msg.replyText(
+          `🛡️ Espera *${formatDurationCompact(outcome.retryAfterSeconds * 1000)}*: durante los primeros 2 minutos solo quien usó \`.r\` puede reclamarla.`,
+        );
+        return;
+      case 'insufficient_coins':
+        await msg.replyText(
+          `🪙 *${username}*, necesitas *${outcome.cost.toLocaleString('en-US')} monedas* para usar \`.cpay\` y solo tienes *${outcome.currentCoins.toLocaleString('en-US')} 🪙*. Vende alguna carta con \`.vender <nº>\`.`,
+        );
+        return;
+      case 'claimed': {
+        const rarity = getRarityInfo(outcome.card.rarity);
+        await msg.replyText(
+          `💸🎉 *${username}* pagó *${outcome.cost.toLocaleString('en-US')} 🪙* (\`.cpay\`) y reclamó sin cooldown a ${rarity.emoji} *${outcome.card.name}* (*${rarity.label}* · valor ${outcome.card.value.toLocaleString('en-US')} 🪙)!\n🪙 Saldo restante: *${outcome.remainingCoins.toLocaleString('en-US')} monedas*.`,
+        );
+        return;
+      }
+    }
+  }
+
+  private async handleGachaSearchSeriesCommand(
+    msg: IncomingBotMessage,
+    rawArgs: string,
+    preferredType?: 'ANIME' | 'MANGA' | 'GAME',
+  ): Promise<void> {
+    if (!this.gacha) {
+      await msg.replyText('El minijuego de cartas no esta activado en esta instancia.');
+      return;
+    }
+    if (!msg.isGroup) {
+      await msg.replyText('🃏 El sistema de cartas solo funciona dentro de grupos.');
+      return;
+    }
+
+    const query = rawArgs.trim();
+    if (!query) {
+      await msg.replyText(
+        '🔎 Indica el nombre o apodo del anime, manga o juego gacha.\nEjemplos: `.anime Chainsaw Man`, `.manga Berserk`, `.juego Honkai Star Rail` (o `.juego hsr`, `genshin`, `wuwa`, `zzz`, `blue archive`, `fgo`, `uma musume`).',
+      );
+      return;
+    }
+
+    await msg.sendTyping(true);
+    try {
+      let result = await this.gacha.searchSeriesCharacters(msg.chatId, query, preferredType);
+      if (!result.found && preferredType) {
+        result = await this.gacha.searchSeriesCharacters(msg.chatId, query);
+      }
+
+      if (!result.found) {
+        await msg.replyText(
+          `🔎 No encontré ningún anime, manga o juego gacha para *"${query}"*. Juegos gacha al día disponibles: *Honkai: Star Rail, Genshin Impact, Wuthering Waves, Zenless Zone Zero, Blue Archive, Fate/Grand Order y Uma Musume*.`,
+        );
+        return;
+      }
+
+      const typeLabel =
+        result.mediaType === 'GAME'
+          ? '🎮 Juego Gacha'
+          : result.mediaType === 'MANGA'
+            ? '📖 Manga'
+            : '📺 Anime';
+      const titleLine = result.titleEnglish
+        ? `*${result.titleRomaji}* _(${result.titleEnglish})_`
+        : `*${result.titleRomaji}*`;
+
+      if (result.characters.length === 0) {
+        await msg.replyText(
+          `${typeLabel} encontrado: ${titleLine}\n⚠️ Esta obra figura en la base, pero no tiene personajes con imagen disponible para cartas.`,
+        );
+        return;
+      }
+
+      const ownedCount = result.characters.filter((c) => c.ownerPhone !== null).length;
+      const freeCount = result.characters.length - ownedCount;
+      const totalSummary =
+        result.totalCharacters > result.characters.length
+          ? `${result.characters.length} de ${result.totalCharacters} personajes totales`
+          : `${result.characters.length} personaje(s)`;
+
+      const charLines = result.characters.map(({ card, ownerPhone }) => {
+        const rarity = getRarityInfo(card.rarity);
+        let ownerLabel = '🟢 *Libre*';
+        if (ownerPhone === MEI_BOT_PLAYER_ID) {
+          ownerLabel = '🔒 *Mei*';
+        } else if (ownerPhone) {
+          const uname = this.gemini.getRegisteredUsername(ownerPhone) ?? formatUserIdLabel(ownerPhone);
+          ownerLabel = `🔒 *${uname}*`;
+        }
+        return `${rarity.emoji} *${card.name}* (${rarity.label} · ${card.value.toLocaleString('en-US')} 🪙) — ${ownerLabel}`;
+      });
+
+      await msg.replyText(
+        [
+          `${typeLabel} disponible en cartas ✅`,
+          `🎬 ${titleLine}`,
+          `🃏 *Mostrando:* ${totalSummary} · 🟢 *Libres:* ${freeCount} · 🔒 *Reclamados aquí:* ${ownedCount}`,
+          '',
+          ...charLines,
+        ].join('\n'),
+      );
+    } finally {
+      await msg.sendTyping(false);
     }
   }
 
@@ -2014,7 +2395,7 @@ export class MessageRouter {
         return;
       case 'price_too_high':
         await msg.replyText(
-          `⚠️ Ese precio es demasiado alto: no puede triplicar el valor base de la carta (*${outcome.baseValue.toLocaleString('en-US')} 🪙*).\nMáximo permitido: *${outcome.maxPrice.toLocaleString('en-US')} monedas* (< 3x).`,
+          `⚠️ Ese precio es demasiado alto: el máximo permitido es *3x* el valor base de la carta (*${outcome.baseValue.toLocaleString('en-US')} 🪙*).\nMáximo permitido: *${outcome.maxPrice.toLocaleString('en-US')} monedas* (≤ 3x).`,
         );
         return;
       case 'buyer_insufficient_coins':

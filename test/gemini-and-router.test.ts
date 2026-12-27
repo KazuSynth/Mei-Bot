@@ -1108,7 +1108,7 @@ describe('GeminiChatService & MessageRouter End-to-End Flow', () => {
       text: '.admin ban30 2',
     });
     await router.handleMessage(banKazu.msg);
-    assert.equal(banKazu.replies[0]?.includes('30 minutos'), true);
+    assert.equal(banKazu.replies[0]?.includes('30m'), true);
 
     // `.ls` shows active 30-min ban badge for Kazu
     const lsAfterBan = createMockMessage({

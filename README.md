@@ -120,25 +120,27 @@ El minijuego funciona **exclusivamente dentro de grupos autorizados**: cada grup
 
 | Comando | Regla / comportamiento |
 | --- | --- |
-| `.r` | Tira un personaje aleatorio no reclamado en el grupo con probabilidad ponderada (**3 tiradas cada 15 min**). Expira en **30 min**. |
-| `.c` *(respondiendo a la carta)* | Reclama la carta (**1 cada 15 min**; los primeros **2 min** son exclusivos de quien tiró `.r`). |
+| `.r` | Lanza tus **3 cartas únicas** del grupo de una sola vez con probabilidad ponderada (**recarga cada 15 min**). Expiran en **30 min**. |
+| `.c` *(respondiendo a la carta)* | Reclama gratis (**1 cada 15 min**; los primeros **2 min** son exclusivos de quien tiró `.r`). |
+| `.cpay` *(respondiendo a la carta)* | Reclama **sin cooldown** pagando **500 monedas** *(todos arrancan con **1,000 🪙** iniciales en cada grupo)*. |
 | `.cd` / `.cooldown` | Muestra tus tiradas disponibles, tiempo de recarga de `.r` y `.c`, y monedas en este grupo. |
+| `.anime <nombre>` · `.manga <nombre>` | Busca una obra en AniList (por nombre, idioma o apodo) y muestra sus personajes con rareza y **quién los tiene en el grupo o si están libres**. También puedes preguntárselo a Mei mencionándola. |
 | `.inv` / `.coleccion` `[rareza]` | Lista tus cartas numeradas del grupo y tu saldo (filtro opcional: `comun`, `raro`, `epico`, `legendario`, `mitico`). |
 | `.card <nº>` | Muestra la foto y ficha completa de tu carta. |
 | `.vender <nº>` | Vende la carta al bot por su valor base en monedas. |
-| `.vender <nº> @user <precio>` · `.comprar` | Ofrece tu carta a otro jugador (o a `@Mei`) a precio libre **menor al triple** (`< 3x`) del valor base. Expira en 60 s. |
-| `.trade @user <tu_nº> <su_nº>` · `.aceptar` | Intercambio atómico de cartas entre dos jugadores del grupo (incluye `@Mei`). Expira en 60 s. |
+| `.vender <nº> @user <precio>` · `.comprar` | Ofrece tu carta a otro jugador (o a `@Mei`) a precio libre de **hasta 3x** (`≤ 3x`) el valor base. Expira en 60 s. |
+| `.trade @user <tu_nº> <su_nº>` · `.aceptar` | Intercambio atómico de cartas entre dos jugadores del grupo (incluye `@Mei`, que decide con criterio propio). Expira en 60 s. |
 
 <details>
 <summary><strong>Tabla de rarezas, probabilidades y valores (ranking real de comunidad AniList)</strong></summary>
 
-| Rareza | Puntuación comunitaria (AniList) | Probabilidad aprox. | Valor base | Tope venta P2P (`< 3x`) |
+| Rareza | Puntuación comunitaria (AniList) | Probabilidad aprox. | Valor base | Tope venta P2P (`≤ 3x`) |
 | --- | --- | ---: | ---: | ---: |
-| ⚪ **Común** | `< 600` | 30% | 50 🪙 | 149 🪙 |
-| 🔵 **Raro** | `600 – 1,799` | 35% | 150 🪙 | 449 🪙 |
-| 🟣 **Épico** | `1,800 – 4,999` | 23% | 400 🪙 | 1,199 🪙 |
-| 🟡 **Legendario** | `5,000 – 13,999` | 9% | 1,000 🪙 | 2,999 🪙 |
-| 🔴 **Mítico** | `14,000+` *(Top ~70 global)* | 3% | 2,500 🪙 | 7,499 🪙 |
+| ⚪ **Común** | `< 600` | 30% | 50 🪙 | 150 🪙 |
+| 🔵 **Raro** | `600 – 1,799` | 35% | 150 🪙 | 450 🪙 |
+| 🟣 **Épico** | `1,800 – 4,999` | 23% | 400 🪙 | 1,200 🪙 |
+| 🟡 **Legendario** | `5,000 – 13,999` | 9% | 1,000 🪙 | 3,000 🪙 |
+| 🔴 **Mítico** | `14,000+` *(Top ~70 global)* | 3% | 2,500 🪙 | 7,500 🪙 |
 
 </details>
 
@@ -149,7 +151,8 @@ El minijuego funciona **exclusivamente dentro de grupos autorizados**: cada grup
 | `.admin` | Admin | Panel con chats autorizados/bloqueados, estado global de IA y lista de admins. |
 | `.ls` / `.admin ls` | Admin | Lista numerada de usuarios registrados. |
 | `.admin borraruser <nº\|user\|tel>` | Admin | Elimina el registro de un usuario. |
-| `.admin ban30 <nº\|user\|tel>` | Admin | Banea a un usuario del bot por **30 minutos** (`.admin unbanuser` para levantar). |
+| `.ban <@user\|user\|nº\|tel> <tiempo>` | Admin | Banea a un usuario del bot por tiempo flexible (`15m`, `2h`, `1d`, etc.). |
+| `.unban <@user\|user\|nº\|tel>` | Admin | Quita el baneo temporal antes de tiempo. |
 | `.admin quitar <nº\|tel\|@mención>` | Admin | Revoca permisos y bloquea `.start` *(si es un grupo, Mei se sale automáticamente)*. |
 | `.admin permitir <B#\|tel>` | Admin | Devuelve el permiso para volver a usar `.start`. |
 | `.iaoff` / `.iaon` | Admin | Pausa o reactiva la IA globalmente (stickers, descargas y cartas siguen activos). |

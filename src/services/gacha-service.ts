@@ -1,6 +1,7 @@
 import { randomInt } from 'node:crypto';
 import type { Logger } from 'pino';
 import {
+  DEFAULT_GACHA_STARTING_COINS,
   normalizeCanonicalUserId,
   type BotDatabase,
   type GachaCardCacheRecord,
@@ -8,6 +9,12 @@ import {
 } from '../db/database.ts';
 import { validateAllowedHostHttpsUrl, type DnsResolver } from '../security/url-validator.ts';
 import { AppError, ValidationError } from '../utils/errors.ts';
+import {
+  ALLOWED_GACHA_GAME_IMAGE_HOSTS,
+  GACHA_GAMES,
+  GachaGamesCatalog,
+  resolveGachaGameByQuery,
+} from './gacha-games-catalog.ts';
 import { detectMediaSignature } from './sticker-service.ts';
 
 export const GachaRarity = {
@@ -36,6 +43,8 @@ export const RARITY_TABLE: Record<GachaRarity, RarityInfo> = {
 };
 
 export const MEI_BOT_PLAYER_ID = 'mei_bot';
+export const GACHA_STARTING_COINS = DEFAULT_GACHA_STARTING_COINS; // 1,000 starting coins per player/group
+export const GACHA_CPAY_COST = 500; // Paid claim without cooldown (`.cpay`)
 export const GACHA_MAX_ROLLS = 3;
 export const GACHA_ROLL_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
 export const GACHA_CLAIM_COOLDOWN_MS = 15 * 60 * 1000; // 15 minutes
@@ -45,12 +54,74 @@ export const GACHA_TRADE_EXPIRY_MS = 60 * 1000; // 60 seconds
 export const GACHA_SALE_EXPIRY_MS = 60 * 1000; // 60 seconds
 
 /**
- * Maximum allowed P2P sale price: strictly below 3x the card's base coin value
- * (cannot triple the base price).
+ * Maximum allowed P2P sale price: up to 3x the card's base coin value
+ * (prevents economy inflation / `.cpay` abuse).
  */
 export function getMaxPlayerSalePrice(baseValue: number): number {
   const safeBase = Number.isFinite(baseValue) && baseValue > 0 ? Math.floor(baseValue) : 1;
-  return Math.max(1, safeBase * 3 - 1);
+  return Math.max(1, safeBase * 3);
+}
+
+/**
+ * Common Spanish / English anime & manga community nicknames mapped to canonical AniList titles
+ * so `.anime` / `.manga` / `.buscar` finds series instantly even by fandom slang.
+ */
+const SERIES_COMMUNITY_ALIASES: Record<string, string> = {
+  snk: 'Shingeki no Kyojin',
+  aot: 'Shingeki no Kyojin',
+  'ataque a los titanes': 'Shingeki no Kyojin',
+  'ataque de los titanes': 'Shingeki no Kyojin',
+  shingeki: 'Shingeki no Kyojin',
+  jjk: 'Jujutsu Kaisen',
+  csm: 'Chainsaw Man',
+  'el hombre motosierra': 'Chainsaw Man',
+  'hombre motosierra': 'Chainsaw Man',
+  motosierra: 'Chainsaw Man',
+  kny: 'Kimetsu no Yaiba',
+  kimetsu: 'Kimetsu no Yaiba',
+  'guardianes de la noche': 'Kimetsu no Yaiba',
+  'demon slayer': 'Kimetsu no Yaiba',
+  bnha: 'Boku no Hero Academia',
+  mha: 'Boku no Hero Academia',
+  hxh: 'Hunter x Hunter',
+  'cazador x': 'Hunter x Hunter',
+  fma: 'Fullmetal Alchemist: Brotherhood',
+  fmab: 'Fullmetal Alchemist: Brotherhood',
+  op: 'One Piece',
+  opm: 'One Punch Man',
+  dbz: 'Dragon Ball Z',
+  dbs: 'Dragon Ball Super',
+  eva: 'Neon Genesis Evangelion',
+  evangelion: 'Neon Genesis Evangelion',
+  jojo: 'JoJo no Kimyou na Bouken',
+  jojos: 'JoJo no Kimyou na Bouken',
+  'los siete pecados capitales': 'Nanatsu no Taizai',
+  '7 pecados capitales': 'Nanatsu no Taizai',
+  'caballeros del zodiaco': 'Saint Seiya',
+  'los caballeros del zodiaco': 'Saint Seiya',
+  'super campeones': 'Captain Tsubasa',
+  sao: 'Sword Art Online',
+  rezero: 'Re:Zero kara Hajimeru Isekai Seikatsu',
+  're zero': 'Re:Zero kara Hajimeru Isekai Seikatsu',
+  konosuba: 'Kono Subarashii Sekai ni Shukufuku wo!',
+  tg: 'Tokyo Ghoul',
+  frieren: 'Sousou no Frieren',
+  dnd: 'Dandadan',
+  'dandadan': 'Dandadan',
+  'solo leveling': 'Ore dake Level Up na Ken',
+};
+
+export function normalizeSeriesSearchQuery(rawQuery: string): string {
+  const clean = rawQuery
+    .replace(/[\x00-\x1f\x7f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 100);
+  const key = clean
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+  return SERIES_COMMUNITY_ALIASES[key] ?? clean;
 }
 
 const ANILIST_GRAPHQL_URL = 'https://graphql.anilist.co';
@@ -70,36 +141,69 @@ interface WeightedGachaTier {
 }
 
 /**
- * Balanced weighted gacha pull table (attainable & hype, without handing out Mythics every roll):
- * -  3% Mítico     (AniList pages 1–3,   ranks #1–75)
- * -  9% Legendario (AniList pages 4–13,  ranks #76–325)
- * - 23% Épico      (AniList pages 14–38, ranks #326–950)
- * - 35% Raro       (AniList pages 39–95, ranks #951–2,375)
- * - 30% Común      (AniList pages 96–180, ranks #2,376–4,500)
+ * Balanced weighted gacha pull table (odds per rolled card stay fixed regardless of floors):
+ * -  3% Mítico     (AniList top pages 1–3)
+ * -  9% Legendario (AniList top pages 4–13 + protagonists everywhere)
+ * - 23% Épico      (AniList top pages 14–38)
+ * - 35% Raro       (AniList top pages 39–95)
+ * - 30% Común      (supporting cast of mid-size series, pages 1–60)
  */
 export const GACHA_WEIGHTED_TIERS: readonly WeightedGachaTier[] = [
   { rarity: GachaRarity.Mitico, weight: 3, minPage: 1, maxPage: 3 },
   { rarity: GachaRarity.Legendario, weight: 9, minPage: 4, maxPage: 13 },
   { rarity: GachaRarity.Epico, weight: 23, minPage: 14, maxPage: 38 },
   { rarity: GachaRarity.Raro, weight: 35, minPage: 39, maxPage: 95 },
-  { rarity: GachaRarity.Comun, weight: 30, minPage: 96, maxPage: 180 },
+  { rarity: GachaRarity.Comun, weight: 30, minPage: 1, maxPage: 60 },
 ];
 
 const ALLOWED_ANILIST_API_HOSTS = new Set(['graphql.anilist.co']);
-const ALLOWED_CARD_IMAGE_HOSTS = new Set(['s4.anilist.co', 'cdn.myanimelist.net']);
+const ALLOWED_CARD_IMAGE_HOSTS = new Set<string>([
+  's4.anilist.co',
+  'cdn.myanimelist.net',
+  ...ALLOWED_GACHA_GAME_IMAGE_HOSTS,
+]);
+
+export type AniListCharacterRole = 'MAIN' | 'SUPPORTING' | 'BACKGROUND';
+
+const RARITY_ORDER: readonly GachaRarity[] = [
+  GachaRarity.Comun,
+  GachaRarity.Raro,
+  GachaRarity.Epico,
+  GachaRarity.Legendario,
+  GachaRarity.Mitico,
+];
+
+/** 0 = Común ... 4 = Mítico (unknown keys count as Común). */
+export function rarityRank(rarity: string): number {
+  const idx = RARITY_ORDER.indexOf(rarity as GachaRarity);
+  return idx < 0 ? 0 : idx;
+}
 
 /**
- * Computes card rarity & coin value calibrated to real anime/manga community rankings
- * (AniList global character favourites + gentle +10% visibility boost for mega-franchises >= 500k):
- * - Mítico     (🔴 2,500 🪙): 14,000+ community score (Top ~70 global icons: Gojo, Luffy, Denji, Levi, Jotaro, Senku, etc.)
- * - Legendario (🟡 1,000 🪙): 5,000 – 13,999 (Top ~71–330 stars: Miku Nakano, Mikey, Alucard, Death the Kid, etc.)
- * - Épico      (🟣   400 🪙): 1,800 – 4,999  (Top ~331–950 well-known favorites: Misaki, Ryuji, Tomie, etc.)
- * - Raro       (🔵   150 🪙): 600 – 1,799    (Top ~951–2,350 recognizable characters)
- * - Común      (⚪    50 🪙): < 600          (Ranks #2,351+)
+ * Community visibility multiplier from the size of the franchise on AniList.
+ * A side character with 1,100 favourites in a 650k-member series (e.g. Wilhelm in Re:Zero)
+ * is far better known than a 1,100-fav lead of a niche show, so big franchises weigh more.
+ */
+export function getFranchiseVisibilityMultiplier(mediaPopularity: number): number {
+  if (mediaPopularity >= 600_000) return 2;
+  if (mediaPopularity >= 400_000) return 1.7;
+  if (mediaPopularity >= 250_000) return 1.45;
+  if (mediaPopularity >= 120_000) return 1.2;
+  return 1;
+}
+
+/**
+ * Community-calibrated rarity (AniList favourites × franchise visibility + protagonist floor):
+ * - Mítico     (🔴 2,500 🪙): score >= 14,000 AND >= 9,000 raw favourites (true global icons)
+ * - Legendario (🟡 1,000 🪙): score >= 5,000 — OR any protagonist / main character (role MAIN)
+ * - Épico      (🟣   400 🪙): score >= 1,600
+ * - Raro       (🔵   150 🪙): score >= 500 — OR any named character of a 400k+ franchise
+ * - Común      (⚪    50 🪙): everything else (truly niche characters)
  */
 export function calculateRarityFromFavorites(
   favorites: number,
   mediaPopularity?: number,
+  role?: AniListCharacterRole | null,
 ): RarityInfo {
   const safeFavs = Number.isFinite(favorites) && favorites > 0 ? Math.floor(favorites) : 0;
   const safeMediaPop =
@@ -107,15 +211,26 @@ export function calculateRarityFromFavorites(
       ? Math.floor(mediaPopularity)
       : 0;
 
-  // Gentle visibility boost only for blockbuster franchises (500k+ community on AniList)
-  const multiplier = safeMediaPop >= 500_000 ? 1.1 : 1;
-  const communityScore = Math.round(safeFavs * multiplier);
+  const communityScore = Math.round(safeFavs * getFranchiseVisibilityMultiplier(safeMediaPop));
 
-  if (communityScore >= 14_000) return RARITY_TABLE.mitico;
-  if (communityScore >= 5_000) return RARITY_TABLE.legendario;
-  if (communityScore >= 1_800) return RARITY_TABLE.epico;
-  if (communityScore >= 600) return RARITY_TABLE.raro;
-  return RARITY_TABLE.comun;
+  let rarity: GachaRarity;
+  if (communityScore >= 14_000 && safeFavs >= 9_000) rarity = GachaRarity.Mitico;
+  else if (communityScore >= 5_000) rarity = GachaRarity.Legendario;
+  else if (communityScore >= 1_600) rarity = GachaRarity.Epico;
+  else if (communityScore >= 500) rarity = GachaRarity.Raro;
+  else rarity = GachaRarity.Comun;
+
+  // Protagonists / main characters of any anime or manga are at least Legendario
+  if (role === 'MAIN' && rarityRank(rarity) < rarityRank(GachaRarity.Legendario)) {
+    rarity = GachaRarity.Legendario;
+  }
+
+  // Named characters of blockbuster franchises are never "Común"
+  if (safeMediaPop >= 400_000 && safeFavs >= 100 && rarity === GachaRarity.Comun) {
+    rarity = GachaRarity.Raro;
+  }
+
+  return RARITY_TABLE[rarity];
 }
 
 export function getRarityInfo(key: string): RarityInfo {
@@ -164,8 +279,8 @@ export function formatDurationCompact(ms: number): string {
 }
 
 /**
- * Anti-SSRF validator for card artwork URLs from official AniList (`s4.anilist.co`)
- * or legacy cached MAL (`cdn.myanimelist.net`) CDNs resolving to public IPs only.
+ * Anti-SSRF validator for card artwork URLs from official AniList, legacy MAL,
+ * and allowlisted Gacha Game CDNs resolving strictly to public IPs only.
  */
 export async function validateCardImageUrl(
   rawUrl: string,
@@ -184,18 +299,99 @@ function isUsableAniListImageUrl(rawUrl: string | undefined): rawUrl is string {
   return true;
 }
 
+interface AniListMediaNode {
+  popularity?: number;
+  title?: { romaji?: string; english?: string };
+}
+
 interface AniListCharacterItem {
   id?: number;
   name?: { full?: string };
   favourites?: number;
   image?: { large?: string };
   media?: {
-    nodes?: Array<{
-      popularity?: number;
-      title?: { romaji?: string; english?: string };
-    }>;
+    edges?: Array<{ characterRole?: string; node?: AniListMediaNode }>;
+    nodes?: AniListMediaNode[];
   };
 }
+
+/**
+ * Shared GraphQL selection for every AniList character query so roll, search and refresh
+ * all rate a character identically (favourites + top-3 franchises + MAIN role).
+ */
+const ANILIST_CHARACTER_FIELDS = `
+  id
+  name { full }
+  favourites
+  image { large }
+  media(perPage: 3, sort: POPULARITY_DESC) {
+    edges { characterRole node { popularity title { romaji english } } }
+  }
+`;
+
+/**
+ * Extracts the biggest franchise popularity, its title, and whether the character is a
+ * protagonist / main character (role MAIN) in any of their 3 most popular works.
+ */
+function extractAniListMediaInfo(item: AniListCharacterItem): {
+  popularity: number;
+  title: string | null;
+  isMain: boolean;
+} {
+  const edges = Array.isArray(item.media?.edges) ? item.media.edges : [];
+  const nodes: AniListMediaNode[] =
+    edges.length > 0
+      ? edges.map((e) => e.node ?? {})
+      : Array.isArray(item.media?.nodes)
+        ? item.media.nodes
+        : [];
+
+  let popularity = 0;
+  for (const n of nodes) {
+    if (typeof n.popularity === 'number' && Number.isFinite(n.popularity)) {
+      popularity = Math.max(popularity, Math.trunc(n.popularity));
+    }
+  }
+  const first = nodes[0];
+  const title = first?.title?.romaji?.trim() || first?.title?.english?.trim() || null;
+  const isMain = edges.some((e) => e.characterRole === 'MAIN');
+  return { popularity, title, isMain };
+}
+
+function buildAniListCard(
+  item: AniListCharacterItem,
+  now: number,
+  overrides?: { animeTitle?: string | null; fallbackPopularity?: number; role?: string | null },
+): GachaCardCacheRecord | null {
+  const rawId = typeof item.id === 'number' ? Math.trunc(item.id) : 0;
+  const name = typeof item.name?.full === 'string' ? item.name.full.trim() : '';
+  const imageUrl = item.image?.large;
+  if (rawId <= 0 || !name || !isUsableAniListImageUrl(imageUrl)) {
+    return null;
+  }
+  const favourites =
+    typeof item.favourites === 'number' && Number.isFinite(item.favourites)
+      ? Math.max(0, Math.trunc(item.favourites))
+      : 0;
+  const info = extractAniListMediaInfo(item);
+  const popularity = Math.max(info.popularity, overrides?.fallbackPopularity ?? 0);
+  const isMain = info.isMain || overrides?.role === 'MAIN';
+  const rarity = calculateRarityFromFavorites(favourites, popularity, isMain ? 'MAIN' : null);
+  const title = overrides?.animeTitle ?? info.title;
+
+  return {
+    malId: ANILIST_ID_OFFSET + rawId,
+    name: name.slice(0, 100),
+    animeTitle: title ? title.slice(0, 120) : null,
+    imageUrl,
+    favorites: favourites,
+    rarity: rarity.key,
+    value: rarity.value,
+    cachedAt: now,
+  };
+}
+
+export const GACHA_RARITY_REFRESH_KEY = 'gacha_rarity_refresh_v4';
 
 export interface ActiveDropView {
   messageId: string;
@@ -260,6 +456,32 @@ export type ClaimOutcome =
   | { status: 'already_owned_in_group' }
   | { status: 'roller_protected'; retryAfterSeconds: number }
   | { status: 'cooldown'; retryAfterMs: number };
+
+export type PaidClaimOutcome =
+  | { status: 'claimed'; card: GachaCardCacheRecord; cardId: number; remainingCoins: number; cost: number }
+  | { status: 'not_found' }
+  | { status: 'expired' }
+  | { status: 'already_claimed' }
+  | { status: 'already_owned_in_group' }
+  | { status: 'roller_protected'; retryAfterSeconds: number }
+  | { status: 'insufficient_coins'; currentCoins: number; cost: number };
+
+export interface SeriesCharacterStatus {
+  card: GachaCardCacheRecord;
+  ownerPhone: string | null;
+}
+
+export interface SeriesSearchResult {
+  found: true;
+  mediaType: 'ANIME' | 'MANGA' | 'GAME';
+  titleRomaji: string;
+  titleEnglish: string | null;
+  popularity: number;
+  totalCharacters: number;
+  characters: SeriesCharacterStatus[];
+}
+
+export type SeriesSearchOutcome = SeriesSearchResult | { found: false; query: string };
 
 export interface CooldownStatus {
   rollsLeft: number;
@@ -331,6 +553,7 @@ export class GachaService {
   private readonly pendingDrops = new Map<string, PendingDrop>();
   private readonly pendingTrades = new Map<string, PendingTradeProposal>();
   private readonly pendingSales = new Map<string, PendingPlayerSale>();
+  private readonly gamesCatalog: GachaGamesCatalog;
 
   // Serialized rate limiter for AniList GraphQL API (comfortably below 90 req/min)
   private apiQueue: Promise<void> = Promise.resolve();
@@ -344,6 +567,12 @@ export class GachaService {
     this.now = options.now ?? (() => Date.now());
     this.randomIntFn = options.randomIntFn ?? ((min, max) => randomInt(min, max));
     this.apiMinIntervalMs = options.apiMinIntervalMs ?? ANILIST_MIN_INTERVAL_MS;
+    this.gamesCatalog = new GachaGamesCatalog({
+      logger: this.logger,
+      fetchFn: this.fetchFn,
+      dnsResolver: this.dnsResolver,
+      now: this.now,
+    });
   }
 
   isNoCdMode(): boolean {
@@ -606,6 +835,243 @@ export class GachaService {
 
     // Keep the claimed tombstone briefly (until drop expiry) so late responders get "already_claimed"
     return { status: 'claimed', card: drop.card, cardId: tx.cardId };
+  }
+
+  /**
+   * Executes `.cpay` atomically: claims an active card drop WITHOUT cooldown by spending 500 coins.
+   * Respects 2-minute roller protection for other players, 30-minute expiry, and no-repeat per group.
+   */
+  claimDropPaid(params: {
+    messageId: string;
+    chatId: string;
+    claimerPhone: string;
+    costCoins?: number;
+  }): PaidClaimOutcome {
+    const now = this.now();
+    const cost = params.costCoins ?? GACHA_CPAY_COST;
+    const canonicalClaimer = normalizeCanonicalUserId(params.claimerPhone);
+    const drop = this.pendingDrops.get(params.messageId);
+
+    if (!drop || drop.chatId !== params.chatId) {
+      return { status: 'not_found' };
+    }
+    if (drop.claimed) {
+      return { status: 'already_claimed' };
+    }
+    if (now > drop.expiresAt) {
+      this.pendingDrops.delete(params.messageId);
+      return { status: 'expired' };
+    }
+    if (now < drop.rollerProtectedUntil && canonicalClaimer !== drop.rollerPhone) {
+      const retryAfterSeconds = Math.max(1, Math.ceil((drop.rollerProtectedUntil - now) / 1000));
+      return { status: 'roller_protected', retryAfterSeconds };
+    }
+
+    const tx = this.db.claimGachaCardWithCoinsAtomically({
+      userPhone: canonicalClaimer,
+      malId: drop.card.malId,
+      chatId: params.chatId,
+      costCoins: cost,
+      maxRolls: GACHA_MAX_ROLLS,
+      now,
+      canClaimDrop: () => !drop.claimed && this.now() <= drop.expiresAt,
+      markDropClaimed: () => {
+        drop.claimed = true;
+      },
+    });
+
+    if (tx.status === 'already_claimed') {
+      return { status: 'already_claimed' };
+    }
+    if (tx.status === 'already_owned_in_group') {
+      drop.claimed = true;
+      return { status: 'already_owned_in_group' };
+    }
+    if (tx.status === 'insufficient_coins') {
+      return { status: 'insufficient_coins', currentCoins: tx.currentCoins, cost: tx.cost };
+    }
+
+    return {
+      status: 'claimed',
+      card: drop.card,
+      cardId: tx.cardId,
+      remainingCoins: tx.remainingCoins,
+      cost,
+    };
+  }
+
+  /**
+   * Searches Anime, Manga (AniList), and live Gacha Games (HSR, Genshin, WuWa, ZZZ,
+   * Blue Archive, FGO, Uma Musume) by name or fandom alias, caches characters in SQLite,
+   * and annotates each character with whether it is FREE or OWNED in `chatId`.
+   */
+  async searchSeriesCharacters(
+    chatId: string,
+    rawQuery: string,
+    preferredType?: 'ANIME' | 'MANGA' | 'GAME',
+  ): Promise<SeriesSearchOutcome> {
+    const cleanRaw = rawQuery.replace(/[\x00-\x1f\x7f]/g, ' ').replace(/\s+/g, ' ').trim();
+    if (!cleanRaw) {
+      return { found: false, query: '' };
+    }
+
+    // 1. Live Gacha Games catalog (checked first for GAME or direct gacha-game queries like "honkai star rail", "hsr", "genshin", "wuwa", etc.)
+    const matchedGame = resolveGachaGameByQuery(cleanRaw);
+    if (matchedGame && preferredType !== 'MANGA') {
+      const roster = await this.gamesCatalog.getGameRoster(matchedGame.id);
+      if (roster.length > 0) {
+        this.db.upsertGachaCardsBatch(roster);
+        const displayLimit = 30;
+        const shown = roster.slice(0, displayLimit);
+        const ownersMap = this.db.getCardOwnersMapInChat(
+          chatId,
+          shown.map((c) => c.malId),
+        );
+        return {
+          found: true,
+          mediaType: 'GAME',
+          titleRomaji: matchedGame.title,
+          titleEnglish: null,
+          popularity: roster.length * 5_000,
+          totalCharacters: roster.length,
+          characters: shown.map((card) => ({
+            card,
+            ownerPhone: ownersMap.get(card.malId) ?? null,
+          })),
+        };
+      }
+      if (preferredType === 'GAME') {
+        throw new AppError(
+          'GACHA_GAME_FETCH_FAILED',
+          `Live roster fetch failed for ${matchedGame.title}`,
+          `⚠️ No pude descargar la lista actualizada de *${matchedGame.title}* en este momento. Intenta de nuevo.`,
+        );
+      }
+    }
+
+    if (preferredType === 'GAME') {
+      return { found: false, query: cleanRaw };
+    }
+
+    const normalizedQuery = normalizeSeriesSearchQuery(cleanRaw);
+    if (!normalizedQuery) {
+      return { found: false, query: '' };
+    }
+
+    const url = await validateAllowedHostHttpsUrl(
+      ANILIST_GRAPHQL_URL,
+      ALLOWED_ANILIST_API_HOSTS,
+      this.dnsResolver,
+    );
+
+    const query = `query ($search: String!, $type: MediaType) {
+      Media(search: $search, type: $type, sort: [SEARCH_MATCH, POPULARITY_DESC]) {
+        id
+        type
+        popularity
+        title { romaji english }
+        characters(sort: [ROLE, FAVOURITES_DESC], perPage: 25) {
+          edges {
+            role
+            node { ${ANILIST_CHARACTER_FIELDS} }
+          }
+        }
+      }
+    }`;
+
+    interface MediaSearchPayload {
+      data?: {
+        Media?: {
+          id?: number;
+          type?: 'ANIME' | 'MANGA';
+          popularity?: number;
+          title?: { romaji?: string; english?: string };
+          characters?: {
+            edges?: Array<{ role?: string; node?: AniListCharacterItem }>;
+            nodes?: AniListCharacterItem[];
+          };
+        } | null;
+      };
+    }
+
+    let payload: MediaSearchPayload;
+    try {
+      payload = await this.enqueueAniListGraphql<MediaSearchPayload>(url, query, {
+        search: normalizedQuery,
+        type: preferredType ?? null,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg.includes('HTTP 404')) {
+        return { found: false, query: normalizedQuery };
+      }
+      throw new AppError(
+        'GACHA_SERIES_SEARCH_FAILED',
+        `AniList series search failed: ${msg}`,
+        '⚠️ No pude consultar AniList en este momento para buscar esa obra. Intenta otra vez.',
+      );
+    }
+
+    const media = payload?.data?.Media;
+    if (!media || !media.title) {
+      return { found: false, query: normalizedQuery };
+    }
+
+    const titleRomaji = media.title.romaji?.trim() || media.title.english?.trim() || normalizedQuery;
+    const titleEnglish =
+      media.title.english?.trim() &&
+      media.title.english.trim().toLowerCase() !== titleRomaji.toLowerCase()
+        ? media.title.english.trim()
+        : null;
+    const popularity = typeof media.popularity === 'number' ? Math.max(0, Math.trunc(media.popularity)) : 0;
+    const rawEdges: Array<{ role?: string; node?: AniListCharacterItem }> = Array.isArray(
+      media.characters?.edges,
+    )
+      ? media.characters.edges
+      : Array.isArray(media.characters?.nodes)
+        ? media.characters.nodes.map((node) => ({ node }))
+        : [];
+    const now = this.now();
+
+    const cards: GachaCardCacheRecord[] = [];
+    const seenIds = new Set<number>();
+    for (const edge of rawEdges) {
+      if (!edge.node) continue;
+      const card = buildAniListCard(edge.node, now, {
+        animeTitle: titleRomaji,
+        fallbackPopularity: popularity,
+        role: edge.role ?? null,
+      });
+      if (!card || seenIds.has(card.malId)) continue;
+      seenIds.add(card.malId);
+      cards.push(card);
+    }
+    // Show protagonists & the most loved characters first
+    cards.sort(
+      (a, b) => rarityRank(b.rarity) - rarityRank(a.rarity) || b.favorites - a.favorites,
+    );
+
+    if (cards.length > 0) {
+      this.db.upsertGachaCardsBatch(cards);
+    }
+
+    const ownersMap = this.db.getCardOwnersMapInChat(
+      chatId,
+      cards.map((c) => c.malId),
+    );
+
+    return {
+      found: true,
+      mediaType: media.type === 'MANGA' ? 'MANGA' : 'ANIME',
+      titleRomaji,
+      titleEnglish,
+      popularity,
+      totalCharacters: cards.length,
+      characters: cards.map((card) => ({
+        card,
+        ownerPhone: ownersMap.get(card.malId) ?? null,
+      })),
+    };
   }
 
   getInventory(chatId: string, userPhone: string, rarityFilter?: GachaRarity): InventorySnapshot {
@@ -944,6 +1410,25 @@ export class GachaService {
     return GACHA_WEIGHTED_TIERS[2]!;
   }
 
+  /**
+   * Picks a card of exactly the rolled rarity; if none is available, the closest LOWER rarity.
+   * Never upgrades a roll, so protagonist / franchise floors don't inflate pull odds.
+   */
+  private pickCardForTier(
+    pool: readonly GachaCardCacheRecord[],
+    targetRarity: GachaRarity,
+    allowLower = true,
+  ): GachaCardCacheRecord | null {
+    const minRank = allowLower ? 0 : rarityRank(targetRarity);
+    for (let r = rarityRank(targetRarity); r >= minRank; r -= 1) {
+      const matches = pool.filter((c) => rarityRank(c.rarity) === r);
+      if (matches.length > 0) {
+        return matches[this.randomIntFn(0, matches.length)] ?? null;
+      }
+    }
+    return null;
+  }
+
   private async pickRandomUnownedCharacterCard(
     chatId: string,
     excludeMalIds?: ReadonlySet<number>,
@@ -959,28 +1444,68 @@ export class GachaService {
       chatId,
       targetTier.rarity,
     );
-    const shouldQueryRemote = unownedInTierCache < 8 || this.randomIntFn(0, 100) < 60;
 
     let selected: GachaCardCacheRecord | null = null;
 
+    // ~30% chance to pull directly from live Gacha Games (HSR, Genshin, WuWa, ZZZ, Blue Archive, FGO, Uma Musume)
+    // while strictly honoring the rolled rarity tier!
+    const tryGachaGameFirst = this.randomIntFn(0, 100) < 30;
+    if (tryGachaGameFirst && GACHA_GAMES.length > 0) {
+      const game = GACHA_GAMES[this.randomIntFn(0, GACHA_GAMES.length)]!;
+      try {
+        const roster = await this.gamesCatalog.getGameRoster(game.id);
+        if (roster.length > 0) {
+          this.db.upsertGachaCardsBatch(roster);
+          const unowned = roster.filter((c) => !ownedInGroup.has(c.malId));
+          selected = this.pickCardForTier(unowned, targetTier.rarity, false);
+        }
+      } catch (err) {
+        this.logger.warn(
+          { gameId: game.id, err: err instanceof Error ? err.message : 'unknown' },
+          'Gacha game live pull failed; falling back to AniList/cache',
+        );
+      }
+    }
+
+    const shouldQueryRemote = !selected && (unownedInTierCache < 8 || this.randomIntFn(0, 100) < 60);
+
     if (shouldQueryRemote) {
-      for (let attempt = 0; attempt < 3 && !selected; attempt += 1) {
-        const tier = attempt === 0 ? targetTier : this.pickWeightedTier();
-        const page = this.randomIntFn(tier.minPage, tier.maxPage + 1);
+      let aniListNetworkFailed = false;
+      // ~25% of AniList remote rolls pull from recent/trending 2024-2026 anime & manga
+      const tryRecentTrending = this.randomIntFn(0, 100) < 25;
+      if (tryRecentTrending) {
         try {
-          const aniCards = await this.fetchAniListCharactersPage(page);
+          const recentPage = this.randomIntFn(1, 16);
+          const recentCards = await this.fetchAniListRecentCharactersPage(recentPage);
+          if (recentCards.length > 0) {
+            this.db.upsertGachaCardsBatch(recentCards);
+            const unowned = recentCards.filter((c) => !ownedInGroup.has(c.malId));
+            selected = this.pickCardForTier(unowned, targetTier.rarity, false);
+          }
+        } catch (err) {
+          aniListNetworkFailed = true;
+          this.logger.warn(
+            { err: err instanceof Error ? err.message : 'unknown' },
+            'AniList recent/trending fetch failed; falling back to SQLite cache',
+          );
+        }
+      }
+
+      for (let attempt = 0; attempt < 3 && !selected && !aniListNetworkFailed; attempt += 1) {
+        const page = this.randomIntFn(targetTier.minPage, targetTier.maxPage + 1);
+        try {
+          const aniCards =
+            targetTier.rarity === GachaRarity.Comun
+              ? await this.fetchAniListSupportingCharactersPage(page)
+              : await this.fetchAniListCharactersPage(page);
           if (aniCards.length > 0) {
             this.db.upsertGachaCardsBatch(aniCards);
             const unowned = aniCards.filter((c) => !ownedInGroup.has(c.malId));
-            if (unowned.length > 0) {
-              const matchingTier = unowned.filter((c) => c.rarity === tier.rarity);
-              const pool = matchingTier.length > 0 ? matchingTier : unowned;
-              selected = pool[this.randomIntFn(0, pool.length)] ?? null;
-            }
+            selected = this.pickCardForTier(unowned, targetTier.rarity, attempt === 2);
           }
         } catch (err) {
           this.logger.warn(
-            { err: err instanceof Error ? err.message : 'unknown', targetRarity: tier.rarity },
+            { err: err instanceof Error ? err.message : 'unknown', targetRarity: targetTier.rarity },
             'AniList GraphQL request failed; attempting SQLite unowned cache fallback',
           );
           break;
@@ -988,18 +1513,27 @@ export class GachaService {
       }
     }
 
+    // SQLite cache fallback: exact rolled tier first, then lower tiers (never silently upgrade)
+    if (!selected) {
+      for (let r = rarityRank(targetTier.rarity); r >= 0 && !selected; r -= 1) {
+        for (let cacheTry = 0; cacheTry < 3; cacheTry += 1) {
+          const cand = this.db.getRandomUnownedCachedGachaCard(chatId, RARITY_ORDER[r], true);
+          if (!cand) break;
+          if (!excludeMalIds?.has(cand.malId)) {
+            selected = cand;
+            break;
+          }
+        }
+      }
+    }
+
+    // Last resort: any unowned cached card so the roll never fails
     if (!selected) {
       for (let cacheTry = 0; cacheTry < 5; cacheTry += 1) {
-        const cand = this.db.getRandomUnownedCachedGachaCard(
-          chatId,
-          cacheTry === 0 ? targetTier.rarity : undefined,
-        );
+        const cand = this.db.getRandomUnownedCachedGachaCard(chatId);
         if (!cand) break;
-        if (!excludeMalIds?.has(cand.malId)) {
-          selected = cand;
-          break;
-        }
         selected = cand;
+        if (!excludeMalIds?.has(cand.malId)) break;
       }
     }
 
@@ -1023,15 +1557,7 @@ export class GachaService {
 
     const query = `query ($page: Int!) {
       Page(page: $page, perPage: 25) {
-        characters(sort: FAVOURITES_DESC) {
-          id
-          name { full }
-          favourites
-          image { large }
-          media(perPage: 1, sort: POPULARITY_DESC) {
-            nodes { popularity title { romaji english } }
-          }
-        }
+        characters(sort: FAVOURITES_DESC) { ${ANILIST_CHARACTER_FIELDS} }
       }
     }`;
 
@@ -1044,38 +1570,195 @@ export class GachaService {
       : [];
     const now = this.now();
     const cards: GachaCardCacheRecord[] = [];
-
     for (const item of items) {
-      const rawId = typeof item.id === 'number' ? Math.trunc(item.id) : 0;
-      const name = typeof item.name?.full === 'string' ? item.name.full.trim() : '';
-      const imageUrl = item.image?.large;
-      if (rawId <= 0 || !name || !isUsableAniListImageUrl(imageUrl)) {
-        continue;
-      }
-      const favourites =
-        typeof item.favourites === 'number' && Number.isFinite(item.favourites)
-          ? Math.max(0, Math.trunc(item.favourites))
-          : 0;
-      const mediaPop = item.media?.nodes?.[0]?.popularity;
-      const rarity = calculateRarityFromFavorites(favourites, mediaPop);
-      const mediaTitle =
-        item.media?.nodes?.[0]?.title?.romaji?.trim() ??
-        item.media?.nodes?.[0]?.title?.english?.trim() ??
-        null;
+      const card = buildAniListCard(item, now);
+      if (card) cards.push(card);
+    }
+    return cards;
+  }
 
-      cards.push({
-        malId: ANILIST_ID_OFFSET + rawId,
-        name: name.slice(0, 100),
-        animeTitle: mediaTitle ? mediaTitle.slice(0, 120) : null,
-        imageUrl,
-        favorites: favourites,
-        rarity: rarity.key,
-        value: rarity.value,
-        cachedAt: now,
-      });
+  /**
+   * Supporting cast of mid-size anime/manga (30k–250k members): the genuinely niche characters
+   * that make up the "Común" tier now that protagonists are floored at Legendario.
+   */
+  private async fetchAniListSupportingCharactersPage(page: number): Promise<GachaCardCacheRecord[]> {
+    const url = await validateAllowedHostHttpsUrl(
+      ANILIST_GRAPHQL_URL,
+      ALLOWED_ANILIST_API_HOSTS,
+      this.dnsResolver,
+    );
+
+    const query = `query ($page: Int!) {
+      Page(page: $page, perPage: 5) {
+        media(sort: POPULARITY_DESC, popularity_greater: 30000, popularity_lesser: 250000) {
+          popularity
+          title { romaji english }
+          characters(role: SUPPORTING, sort: FAVOURITES_DESC, perPage: 10) {
+            edges { role node { ${ANILIST_CHARACTER_FIELDS} } }
+          }
+        }
+      }
+    }`;
+
+    interface SupportMediaNode {
+      popularity?: number;
+      title?: { romaji?: string; english?: string };
+      characters?: { edges?: Array<{ role?: string; node?: AniListCharacterItem }> };
+    }
+
+    const payload = await this.enqueueAniListGraphql<{
+      data?: { Page?: { media?: SupportMediaNode[] } };
+    }>(url, query, { page });
+
+    const mediaList = Array.isArray(payload?.data?.Page?.media) ? payload.data.Page.media : [];
+    const now = this.now();
+    const cards: GachaCardCacheRecord[] = [];
+    const seen = new Set<number>();
+    for (const media of mediaList) {
+      const mediaPop = typeof media.popularity === 'number' ? media.popularity : 0;
+      const mediaTitle = media.title?.romaji?.trim() || media.title?.english?.trim() || null;
+      const edges = Array.isArray(media.characters?.edges) ? media.characters.edges : [];
+      for (const edge of edges) {
+        if (!edge.node) continue;
+        const card = buildAniListCard(edge.node, now, {
+          animeTitle: mediaTitle,
+          fallbackPopularity: mediaPop,
+        });
+        if (!card || seen.has(card.malId)) continue;
+        seen.add(card.malId);
+        cards.push(card);
+      }
+    }
+    return cards;
+  }
+
+  /**
+   * Queries AniList for currently trending & recent (2024–present) Anime & Manga characters
+   * so brand-new releases continuously appear in `.r` rolls alongside classic favorites.
+   */
+  private async fetchAniListRecentCharactersPage(page: number): Promise<GachaCardCacheRecord[]> {
+    const url = await validateAllowedHostHttpsUrl(
+      ANILIST_GRAPHQL_URL,
+      ALLOWED_ANILIST_API_HOSTS,
+      this.dnsResolver,
+    );
+
+    const query = `query ($page: Int!) {
+      Page(page: $page, perPage: 6) {
+        media(startDate_greater: 20240101, sort: [TRENDING_DESC, POPULARITY_DESC]) {
+          popularity
+          title { romaji english }
+          characters(sort: [ROLE, FAVOURITES_DESC], perPage: 6) {
+            edges { role node { ${ANILIST_CHARACTER_FIELDS} } }
+          }
+        }
+      }
+    }`;
+
+    interface RecentMediaNode {
+      popularity?: number;
+      title?: { romaji?: string; english?: string };
+      characters?: { edges?: Array<{ role?: string; node?: AniListCharacterItem }> };
+    }
+
+    const payload = await this.enqueueAniListGraphql<{
+      data?: { Page?: { media?: RecentMediaNode[] } };
+    }>(url, query, { page });
+
+    const mediaList = Array.isArray(payload?.data?.Page?.media) ? payload.data.Page.media : [];
+    const now = this.now();
+    const cards: GachaCardCacheRecord[] = [];
+    const seen = new Set<number>();
+
+    for (const media of mediaList) {
+      const mediaPop = typeof media.popularity === 'number' ? media.popularity : 0;
+      const mediaTitle = media.title?.romaji?.trim() || media.title?.english?.trim() || null;
+      const edges = Array.isArray(media.characters?.edges) ? media.characters.edges : [];
+      for (const edge of edges) {
+        if (!edge.node) continue;
+        const card = buildAniListCard(edge.node, now, {
+          animeTitle: mediaTitle,
+          fallbackPopularity: mediaPop,
+          role: edge.role ?? null,
+        });
+        if (!card || seen.has(card.malId)) continue;
+        seen.add(card.malId);
+        cards.push(card);
+      }
     }
 
     return cards;
+  }
+
+  /**
+   * One-time background re-rating of every cached card (and therefore every card already
+   * owned by players) with the community rarity model + protagonist floor.
+   * Runs AniList lookups in batches of 50 through the rate-limited queue and re-syncs
+   * every live gacha game roster. Retries on next boot if AniList is unreachable.
+   */
+  async refreshCachedCardRarities(): Promise<{ updated: number; skipped: boolean }> {
+    if (this.db.getSetting(GACHA_RARITY_REFRESH_KEY) === '1') {
+      return { updated: 0, skipped: true };
+    }
+
+    let updated = 0;
+
+    // 1) Gacha games: re-fetch rosters (re-rated with the new floors) and upsert
+    for (const game of GACHA_GAMES) {
+      try {
+        const roster = await this.gamesCatalog.getGameRoster(game.id, true);
+        if (roster.length > 0) {
+          this.db.upsertGachaCardsBatch(roster);
+          updated += roster.length;
+        }
+      } catch {
+        // Non-fatal; the roster refreshes again on demand
+      }
+    }
+
+    // 2) AniList characters already in cache (including owned cards)
+    const ids = this.db.listCachedGachaCardIdsInRange(ANILIST_ID_OFFSET, 2 * ANILIST_ID_OFFSET);
+    const url = await validateAllowedHostHttpsUrl(
+      ANILIST_GRAPHQL_URL,
+      ALLOWED_ANILIST_API_HOSTS,
+      this.dnsResolver,
+    );
+    const query = `query ($ids: [Int]) {
+      Page(page: 1, perPage: 50) {
+        characters(id_in: $ids) { ${ANILIST_CHARACTER_FIELDS} }
+      }
+    }`;
+
+    for (let i = 0; i < ids.length; i += 50) {
+      const batch = ids.slice(i, i + 50).map((id) => id - ANILIST_ID_OFFSET);
+      let payload: { data?: { Page?: { characters?: AniListCharacterItem[] } } };
+      try {
+        payload = await this.enqueueAniListGraphql(url, query, { ids: batch });
+      } catch (err) {
+        this.logger.warn(
+          { err: err instanceof Error ? err.message : 'unknown', done: i, total: ids.length },
+          'Card rarity refresh paused (AniList unreachable); will retry on next start',
+        );
+        return { updated, skipped: false };
+      }
+      const items = Array.isArray(payload?.data?.Page?.characters)
+        ? payload.data.Page.characters
+        : [];
+      const now = this.now();
+      const cards: GachaCardCacheRecord[] = [];
+      for (const item of items) {
+        const card = buildAniListCard(item, now);
+        if (card) cards.push(card);
+      }
+      if (cards.length > 0) {
+        this.db.upsertGachaCardsBatch(cards);
+        updated += cards.length;
+      }
+    }
+
+    this.db.setSetting(GACHA_RARITY_REFRESH_KEY, '1', this.now());
+    this.logger.info({ updated }, 'Community card rarities refreshed');
+    return { updated, skipped: false };
   }
 
   private enqueueAniListGraphql<T>(

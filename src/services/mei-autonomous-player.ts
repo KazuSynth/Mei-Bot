@@ -513,12 +513,18 @@ export class MeiAutonomousPlayer {
         }
       }
 
-      // 2) Roll all available rolls (up to 3) visibly showing `.r` before each drop,
+      // 2) Send `.r` ONCE to drop all 3 unique cards (matching human `.r` behavior),
       //    with per-roll resilience so a transient API/socket glitch never aborts the session!
       const rollsToDo = Math.min(GACHA_MAX_ROLLS, cd.rollsLeft);
       if (rollsToDo <= 0) {
         return 'skipped';
       }
+
+      const initTransport = getTransport();
+      if (!initTransport) {
+        return 'skipped';
+      }
+      await initTransport.sendGroupText(chatId, '.r');
 
       const rolledDrops: Array<{ messageId: string; card: GachaCardCacheRecord }> = [];
       const seenInBatch = new Set<number>();
@@ -536,9 +542,6 @@ export class MeiAutonomousPlayer {
           const t = getTransport();
           if (!t) break;
           try {
-            if (attempt === 0) {
-              await t.sendGroupText(chatId, '.r');
-            }
             const roll = await this.gacha.rollCard(chatId, MEI_BOT_PLAYER_ID, seenInBatch);
             if (roll.status !== 'rolled') {
               i = rollsToDo; // Out of rolls — stop loop cleanly
@@ -548,8 +551,8 @@ export class MeiAutonomousPlayer {
             seenInBatch.add(roll.card.malId);
             const rarity = getRarityInfo(roll.card.rarity);
             const rollFooter = this.gacha.isNoCdMode()
-              ? '🎲 Tirada de *Mei* · ⚡ *Sin CD (test)*'
-              : `🎲 Tirada de *Mei* (${roll.rollsLeft}/${GACHA_MAX_ROLLS} restantes · recarga en ${formatDurationCompact(roll.nextResetInMs)})`;
+              ? `🎲 Tirada *${i + 1}/${rollsToDo}* de *Mei* · ⚡ *Sin CD (test)*`
+              : `🎲 Tirada *${i + 1}/${rollsToDo}* de *Mei* (${roll.rollsLeft}/${GACHA_MAX_ROLLS} restantes · recarga en ${formatDurationCompact(roll.nextResetInMs)})`;
 
             const caption = [
               `✨ *${roll.card.name}*`,
@@ -558,7 +561,7 @@ export class MeiAutonomousPlayer {
               `❤️ *Favoritos:* ${roll.card.favorites.toLocaleString('en-US')}`,
               `🪙 *Valor:* ${roll.card.value.toLocaleString('en-US')} monedas`,
               '',
-              'Responde a esta foto con `.c` para reclamarla (2 min de protección para *Mei*, expira en 30 min).',
+              'Responde a esta foto con `.c` o `.cpay` para reclamarla (2 min de protección para *Mei*, expira en 30 min).',
               rollFooter,
             ].join('\n');
 

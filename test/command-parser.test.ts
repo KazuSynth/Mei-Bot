@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { CommandName, parseCommand } from '../src/bot/command-parser.ts';
+import { CommandName, parseCommand, parseFlexibleDurationMs } from '../src/bot/command-parser.ts';
 
 describe('Command Parser', () => {
   it('parses all supported dot commands and aliases', () => {
@@ -53,6 +53,21 @@ describe('Command Parser', () => {
     assert.deepEqual(parseCommand('.iaoff'), { name: CommandName.IaOff, args: '', raw: '.iaoff' });
     assert.deepEqual(parseCommand('.iaon'), { name: CommandName.IaOn, args: '', raw: '.iaon' });
     assert.deepEqual(parseCommand('.nocd on'), { name: CommandName.NoCd, args: 'on', raw: '.nocd on' });
+    assert.deepEqual(parseCommand('.ban @Juan 15m'), { name: CommandName.Ban, args: '@Juan 15m', raw: '.ban @Juan 15m' });
+    assert.deepEqual(parseCommand('.unban Juan'), { name: CommandName.Unban, args: 'Juan', raw: '.unban Juan' });
+    assert.deepEqual(parseCommand('.cpay'), { name: CommandName.ClaimPay, args: '', raw: '.cpay' });
+    assert.deepEqual(parseCommand('.anime jjk'), { name: CommandName.SearchAnime, args: 'jjk', raw: '.anime jjk' });
+    assert.deepEqual(parseCommand('.manga berserk'), { name: CommandName.SearchManga, args: 'berserk', raw: '.manga berserk' });
+    assert.deepEqual(parseCommand('.juego honkai star rail'), { name: CommandName.SearchGame, args: 'honkai star rail', raw: '.juego honkai star rail' });
+    assert.deepEqual(parseCommand('.gacha hsr'), { name: CommandName.SearchGame, args: 'hsr', raw: '.gacha hsr' });
+
+    assert.equal(parseFlexibleDurationMs('15m'), 15 * 60 * 1000);
+    assert.equal(parseFlexibleDurationMs('2h'), 2 * 60 * 60 * 1000);
+    assert.equal(parseFlexibleDurationMs('1d'), 24 * 60 * 60 * 1000);
+    assert.equal(parseFlexibleDurationMs('1h30m'), 90 * 60 * 1000);
+    assert.equal(parseFlexibleDurationMs('45'), 45 * 60 * 1000);
+    assert.equal(parseFlexibleDurationMs('10 minutos'), 10 * 60 * 1000);
+    assert.equal(parseFlexibleDurationMs('invalido'), null);
     assert.deepEqual(parseCommand('.ls'), { name: CommandName.Ls, args: '', raw: '.ls' });
     assert.deepEqual(parseCommand('.user Kazu'), {
       name: CommandName.User,

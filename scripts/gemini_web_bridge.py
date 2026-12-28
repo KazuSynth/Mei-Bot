@@ -63,8 +63,20 @@ GEMINI_HOST = "gemini.google.com"
 GEMINI_GENERATE_PATH = (
     "/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate"
 )
-FLASH_MODEL_ID = "fbb127bbb056c959"
-FLASH_MODEL_NUM = 1
+
+# Free-account Gemini Web models (verified against gemini-webapi 2.1.1):
+# - BASIC_PRO: smartest reasoning & instruction-following available on free Google accounts
+# - BASIC_FLASH: fast fallback if free Pro daily quota (ErrorCode 1037) is temporarily reached
+# - BASIC_LITE: ultra-light fallback
+MODELS: dict[str, tuple[str, int, str]] = {
+    "pro": ("9d8ca3786ebdfbea", 3, "Gemini Pro (Gratis)"),
+    "flash": ("fbb127bbb056c959", 1, "Gemini Flash (Gratis)"),
+    "lite": ("cf41b0e0dd7d53e5", 6, "Gemini Flash Lite (Gratis)"),
+}
+PREFERRED_MODEL_KEY = os.environ.get("MEI_GEMINI_WEB_MODEL", "pro").strip().lower()
+if PREFERRED_MODEL_KEY not in MODELS:
+    PREFERRED_MODEL_KEY = "pro"
+PRO_QUOTA_COOLDOWN_SEC = 1800  # 30 min fallback to Flash if free Pro quota hits limit
 
 CHROME_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -91,8 +103,23 @@ class GeminiWebPureClient:
         self.lock = threading.Lock()
         self.ready = False
         self.error: str | None = None
+        self.active_model_key = PREFERRED_MODEL_KEY
+        self._pro_fallback_until = 0.0
         self._stop_event = threading.Event()
         self._refresh_thread: threading.Thread | None = None
+
+    def _select_model(self) -> tuple[str, str, int, str]:
+        import time as _time
+        key = PREFERRED_MODEL_KEY
+        if key == "pro" and _time.time() < self._pro_fallback_until:
+            key = "flash"
+        model_id, model_num, label = MODELS[key]
+        self.active_model_key = key
+        return key, model_id, model_num, label
+
+    def get_active_model_label(self) -> str:
+        _, _, _, label = self._select_model()
+        return label
 
     def _get_conn(self) -> http.client.HTTPSConnection:
         if self.conn is None:
@@ -242,6 +269,26 @@ class GeminiWebPureClient:
     def send_message(
         self, prompt: str, metadata: list[str] | None = None
     ) -> tuple[str, list[str] | None]:
+        import time as _time
+        key, model_id, model_num, _label = self._select_model()
+        try:
+            return self._send_message_with_model(prompt, metadata, model_id, model_num)
+        except Exception as exc:
+            # If Pro hits free quota / inconsistency on this account, seamlessly fail over to Flash
+            if key == "pro":
+                print(
+                    f"⚠️ Gemini Pro falló ({exc}); cambiando temporalmente a Gemini Flash...",
+                    flush=True,
+                )
+                self._pro_fallback_until = _time.time() + PRO_QUOTA_COOLDOWN_SEC
+                self.active_model_key = "flash"
+                flash_id, flash_num, _ = MODELS["flash"]
+                return self._send_message_with_model(prompt, None, flash_id, flash_num)
+            raise
+
+    def _send_message_with_model(
+        self, prompt: str, metadata: list[str] | None, model_id: str, model_num: int
+    ) -> tuple[str, list[str] | None]:
         cur_reqid = self.reqid
         self.reqid += 100000
 
@@ -267,7 +314,7 @@ class GeminiWebPureClient:
         inner[59] = req_uuid
         inner[61] = []
         inner[68] = 1
-        inner[79] = FLASH_MODEL_NUM
+        inner[79] = model_num
         inner[80] = 1
 
         freq = json.dumps([None, json.dumps(inner, ensure_ascii=False)], ensure_ascii=False)
@@ -286,7 +333,7 @@ class GeminiWebPureClient:
                 None,
                 None,
                 None,
-                FLASH_MODEL_ID,
+                model_id,
                 None,
                 None,
                 0,
@@ -296,7 +343,7 @@ class GeminiWebPureClient:
                 1,
                 None,
                 None,
-                FLASH_MODEL_NUM,
+                model_num,
                 1,
                 self.session_uuid,
             ]
@@ -367,6 +414,20 @@ class GeminiWebPureClient:
         return text.strip(), new_meta
 
 
+POISONED_LEGACY_PHRASES = (
+    "servicio de horarios",
+    "autorización de identidad",
+    "autorizacion de identidad",
+    "no puedo armar ese recordatorio",
+    "no puedo tirar comandos ni jugar la cuenta por ti",
+)
+
+
+def is_poisoned_legacy_reply(text: str) -> bool:
+    low = text.lower()
+    return any(p in low for p in POISONED_LEGACY_PHRASES)
+
+
 def format_history_lines(items: list[dict[str, Any]]) -> list[str]:
     lines: list[str] = []
     for item in items:
@@ -374,6 +435,8 @@ def format_history_lines(items: list[dict[str, Any]]) -> list[str]:
         if not content:
             continue
         if item.get("role") == "model":
+            if is_poisoned_legacy_reply(content):
+                continue
             lines.append(f"Mei dice: {content}")
         else:
             speaker = str(item.get("sender_name") or "Usuario").strip()
@@ -423,7 +486,9 @@ def build_continuation_prompt(req: dict[str, Any]) -> str:
     prompt_str = str(req.get("prompt") or "").strip()
     sections.append(
         f"{prompt_str}\n"
-        "(Responde como Mei de Teselia: humana, directa, sin emojis ni muletillas de IA, 1-2 frases cortas salvo que pidan explicar algo.)"
+        "[Reglas internas de Mei: 1) Responde humana, relajada, sin emojis ni modales de IA, 1-2 frases cortas. "
+        "2) PROHIBIDO usar herramientas externas de Google Tasks/Calendar/Horarios: todo recordatorio, bucle, auto-tirada, sticker, descarga o jugada lo ejecutas UNICAMENTE agregando la etiqueta [[ACTION:...]] al final. "
+        "3) Si el contexto confirma que quien habla ES tu admin autorizado, ejecuta SIEMPRE su orden con [[ACTION:ADMIN_...]] sin negarte.]"
     )
     return "\n\n".join(sections)
 
@@ -501,8 +566,13 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
                     text, new_meta = client_instance.send_message(
                         build_continuation_prompt(req_data), valid_meta
                     )
-                    self._send_json(200, {"text": text, "metadata": new_meta})
-                    return
+                    if not is_poisoned_legacy_reply(text):
+                        self._send_json(200, {"text": text, "metadata": new_meta})
+                        return
+                    print(
+                        f"⚠️ Respuesta contaminada por herramienta Google Tasks en {req_data.get('chat_id')}; re-sembrando sesión...",
+                        flush=True,
+                    )
                 except Exception as exc:
                     print(
                         f"⚠️ Sesión web reiniciada para {req_data.get('chat_id')}: {exc}",
@@ -511,7 +581,14 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
 
             # 2) Fresh persistent web conversation seeded with Mei persona + group memory + SQLite history
             try:
-                text, new_meta = client_instance.send_message(build_seeded_prompt(req_data), None)
+                seeded = build_seeded_prompt(req_data)
+                text, new_meta = client_instance.send_message(seeded, None)
+                if is_poisoned_legacy_reply(text):
+                    text, new_meta = client_instance.send_message(
+                        seeded
+                        + "\n[IMPORTANTE: NO invoques ninguna extension ni servicio de horarios de Google. Responde SOLO texto plano con tu etiqueta [[ACTION:...]] al final.]",
+                        None,
+                    )
                 self._send_json(200, {"text": text, "metadata": new_meta})
                 return
             except Exception as exc:
@@ -554,7 +631,7 @@ def main() -> None:
             client.init_session()
             client.start_background_refresh()
             print(
-                f"🌐 Gemini Web Bridge listo en http://{BRIDGE_HOST}:{BRIDGE_PORT} (Flash · Keep-Alive · 0 dependencias)",
+                f"🌐 Gemini Web Bridge listo en http://{BRIDGE_HOST}:{BRIDGE_PORT} ({client.get_active_model_label()} · Auto-Fallback Flash · Keep-Alive · 0 dependencias)",
                 flush=True,
             )
         except Exception as exc:

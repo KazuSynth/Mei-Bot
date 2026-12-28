@@ -16,6 +16,7 @@ import makeWASocket, {
 import type { Logger } from 'pino';
 import qrcode from 'qrcode-terminal';
 import { validatePublicHttpsMediaUrl } from '../security/url-validator.ts';
+import type { AutomationService } from '../services/automation-service.ts';
 import type { MeiAutonomousPlayer } from '../services/mei-autonomous-player.ts';
 import { detectMediaSignature } from '../services/sticker-service.ts';
 import type {
@@ -30,6 +31,7 @@ export interface WhatsAppClientOptions {
   pairingPhone?: string;
   router: MessageRouter;
   autonomousPlayer?: MeiAutonomousPlayer;
+  automation?: AutomationService;
   logger: Logger;
 }
 
@@ -269,6 +271,7 @@ export class WhatsAppBotClient {
   private readonly pairingPhone?: string;
   private readonly router: MessageRouter;
   private readonly autonomousPlayer?: MeiAutonomousPlayer;
+  private readonly automation?: AutomationService;
   private readonly logger: Logger;
 
   private sock: WASocket | null = null;
@@ -287,6 +290,7 @@ export class WhatsAppBotClient {
     this.pairingPhone = options.pairingPhone;
     this.router = options.router;
     this.autonomousPlayer = options.autonomousPlayer;
+    this.automation = options.automation;
     this.logger = options.logger;
   }
 
@@ -298,6 +302,7 @@ export class WhatsAppBotClient {
   async stop(): Promise<void> {
     this.stopped = true;
     this.autonomousPlayer?.stop();
+    this.automation?.stop();
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -519,6 +524,26 @@ export class WhatsAppBotClient {
           },
         });
         this.autonomousPlayer?.start();
+        this.automation?.attachTransport({
+          sendReminderText: async (targetChatId, body, mentions) => {
+            const sent = await sock.sendMessage(targetChatId, { text: body, mentions });
+            this.trackSentId(sent?.key?.id, sent);
+          },
+          sendGroupImage: async (targetChatId, image, caption, mentions) => {
+            const safePhoto = await ensureWhatsAppPhotoBuffer(image);
+            const jpegThumbnail = await buildJpegThumbnailBase64(safePhoto);
+            const sent = await sock.sendMessage(targetChatId, {
+              image: safePhoto,
+              caption,
+              mentions,
+              jpegThumbnail,
+            });
+            const sentId = sent?.key?.id ?? null;
+            this.trackSentId(sentId, sent);
+            return sentId;
+          },
+        });
+        this.automation?.start();
       }
 
       if (connection === 'close') {
@@ -689,6 +714,7 @@ export class WhatsAppBotClient {
           mentionedJids,
           quotedSenderId: quotedParticipant,
           quotedMessageId: ctx?.stanzaId ?? undefined,
+          quotedText: extractText(quotedMessage) || undefined,
           text,
           directMediaKind,
           quotedMediaKind,
@@ -740,6 +766,66 @@ export class WhatsAppBotClient {
           },
           leaveGroup: async (groupId) => {
             await sock.groupLeave(groupId);
+          },
+          isBotGroupAdmin: async (groupId) => {
+            try {
+              const meta = await sock.groupMetadata(groupId);
+              return meta.participants.some((p) => {
+                const idUser = normalizeJidUser(p.id);
+                const pnUser = p.phoneNumber ? normalizeJidUser(p.phoneNumber) : '';
+                const lidUser = p.lid ? normalizeJidUser(p.lid) : '';
+                const isMe =
+                  botIdSet.has(idUser) ||
+                  (Boolean(pnUser) && botIdSet.has(pnUser)) ||
+                  (Boolean(lidUser) && botIdSet.has(lidUser));
+                return Boolean(isMe && (p.admin === 'admin' || p.admin === 'superadmin'));
+              });
+            } catch {
+              return false;
+            }
+          },
+          kickGroupParticipant: async (groupId, targetJidOrPhone) => {
+            try {
+              const meta = await sock.groupMetadata(groupId);
+              const targetUser = normalizeJidUser(targetJidOrPhone).replace(/[^\d]/g, '') || normalizeJidUser(targetJidOrPhone);
+              const found = meta.participants.find((p) => {
+                const idUser = normalizeJidUser(p.id);
+                const pnUser = p.phoneNumber ? normalizeJidUser(p.phoneNumber) : '';
+                const lidUser = p.lid ? normalizeJidUser(p.lid) : '';
+                return idUser === targetUser || pnUser === targetUser || lidUser === targetUser;
+              });
+              if (!found) {
+                return { ok: false, reason: 'not_in_group' };
+              }
+              await sock.groupParticipantsUpdate(groupId, [found.id], 'remove');
+              return { ok: true };
+            } catch (err) {
+              return {
+                ok: false,
+                reason: err instanceof Error ? err.message : 'kick_failed',
+              };
+            }
+          },
+          addGroupParticipant: async (groupId, phoneDigits) => {
+            const digits = phoneDigits.replace(/[^\d]/g, '');
+            if (digits.length < 7 || digits.length > 15) {
+              return { ok: false, reason: 'invalid_phone' };
+            }
+            try {
+              const jid = `${digits}@s.whatsapp.net`;
+              const results = await sock.groupParticipantsUpdate(groupId, [jid], 'add');
+              const first = Array.isArray(results) ? results[0] : undefined;
+              const status = first?.status ? String(first.status) : '200';
+              if (status === '200') {
+                return { ok: true, status };
+              }
+              return { ok: false, status, reason: `wa_status_${status}` };
+            } catch (err) {
+              return {
+                ok: false,
+                reason: err instanceof Error ? err.message : 'add_failed',
+              };
+            }
           },
           sendMessageToChat: async (targetChatId, body, quotedMessageId) => {
             const quotedMsg = quotedMessageId ? this.sentMessagesById.get(quotedMessageId) : undefined;

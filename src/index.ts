@@ -15,6 +15,7 @@ import {
   vaultExists,
   type VaultPayload,
 } from './security/vault.ts';
+import { AutomationService } from './services/automation-service.ts';
 import { GachaService } from './services/gacha-service.ts';
 import { GeminiChatService } from './services/gemini-service.ts';
 import { createGeminiWebBridgeAdapter } from './services/gemini-web-adapter.ts';
@@ -182,6 +183,12 @@ async function main(): Promise<void> {
     logger,
   });
 
+  const automationService = new AutomationService({
+    db,
+    gacha: gachaService,
+    logger,
+  });
+
   const autonomousPlayer = new MeiAutonomousPlayer({
     auth: authService,
     gemini: geminiService,
@@ -196,6 +203,7 @@ async function main(): Promise<void> {
     videos: videoDownloader,
     gacha: gachaService,
     autonomousPlayer,
+    automation: automationService,
     logger,
     startedAt,
     getBinariesStatus: () => binaries,
@@ -206,6 +214,7 @@ async function main(): Promise<void> {
     pairingPhone: savedConfig.whatsappPairingPhone,
     router,
     autonomousPlayer,
+    automation: automationService,
     logger,
   });
 

@@ -55,6 +55,12 @@ describe('Command Parser', () => {
     assert.deepEqual(parseCommand('.nocd on'), { name: CommandName.NoCd, args: 'on', raw: '.nocd on' });
     assert.deepEqual(parseCommand('.ban @Juan 15m'), { name: CommandName.Ban, args: '@Juan 15m', raw: '.ban @Juan 15m' });
     assert.deepEqual(parseCommand('.unban Juan'), { name: CommandName.Unban, args: 'Juan', raw: '.unban Juan' });
+    assert.deepEqual(parseCommand('.kick @Juan'), { name: CommandName.Kick, args: '@Juan', raw: '.kick @Juan' });
+    assert.deepEqual(parseCommand('.add 584141234567'), { name: CommandName.Add, args: '584141234567', raw: '.add 584141234567' });
+    assert.deepEqual(parseCommand('.reglas'), { name: CommandName.Rules, args: '', raw: '.reglas' });
+    assert.deepEqual(parseCommand('.regla limite .yt 3 1d ban 1h'), { name: CommandName.Rules, args: 'limite .yt 3 1d ban 1h', raw: '.regla limite .yt 3 1d ban 1h' });
+    assert.deepEqual(parseCommand('.recordar cd'), { name: CommandName.Remind, args: 'cd', raw: '.recordar cd' });
+    assert.deepEqual(parseCommand('.recordatorios'), { name: CommandName.Reminders, args: '', raw: '.recordatorios' });
     assert.deepEqual(parseCommand('.cpay'), { name: CommandName.ClaimPay, args: '', raw: '.cpay' });
     assert.deepEqual(parseCommand('.anime jjk'), { name: CommandName.SearchAnime, args: 'jjk', raw: '.anime jjk' });
     assert.deepEqual(parseCommand('.manga berserk'), { name: CommandName.SearchManga, args: 'berserk', raw: '.manga berserk' });

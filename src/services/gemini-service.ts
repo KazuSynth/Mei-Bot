@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { Logger } from 'pino';
 import {
   normalizeCanonicalUserId,
@@ -19,7 +20,11 @@ const MAX_USER_PROMPT_CHARS = 2500;
 const MAX_USERNAME_CHARS = 24;
 const MIN_USERNAME_CHARS = 2;
 const CHAT_IDLE_TIMEOUT_MS = 20 * 60 * 1000; // 20 minutes auto-pause for continuous DM mode
-const GEMINI_WEB_META_PREFIX = 'gweb:';
+const PROMPT_VERSION_TAG = createHash('sha256')
+  .update(MEI_SYSTEM_INSTRUCTION)
+  .digest('hex')
+  .slice(0, 8);
+const GEMINI_WEB_META_PREFIX = `gweb:v${PROMPT_VERSION_TAG}:`;
 const GEMINI_WEB_HISTORY_TURNS = 16;
 
 export interface SenderIdentity {
@@ -80,7 +85,7 @@ export class GeminiChatService {
   }
 
   getActiveModelName(): string {
-    return 'Gemini Web (Persistente)';
+    return 'Gemini Pro Web (Persistente · Auto-Fallback Flash)';
   }
 
   /**

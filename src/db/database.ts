@@ -79,6 +79,72 @@ export interface UserGachaStateRecord {
   lastRollReset: number;
   lastClaimAt: number;
   coins: number;
+  lastDailyKey?: string;
+}
+
+export type AdminRuleType = 'cmd_limit' | 'insult_mei' | 'keyword_trigger';
+export type AdminRuleActionType = 'ban' | 'kick';
+
+export interface AdminRuleRecord {
+  id: number;
+  chatId: string; // group JID or '*'
+  ruleType: AdminRuleType;
+  targetUserId: string; // canonical userId or '*'
+  triggerValue: string; // command name (without '.'), '' for insult_mei, or keyword
+  thresholdCount: number;
+  windowMs: number;
+  actionType: AdminRuleActionType;
+  actionDurationMs: number;
+  createdBy: string;
+  createdAt: number;
+  enabled: boolean;
+}
+
+export type UserReminderKind = 'cd_roll' | 'cd_claim' | 'cd_any' | 'custom';
+
+export interface UserReminderRecord {
+  id: number;
+  chatId: string;
+  userId: string;
+  userJid: string;
+  username: string;
+  kind: UserReminderKind;
+  message: string;
+  fireAt: number;
+  createdAt: number;
+  fired: boolean;
+}
+
+export type AutomationTriggerType =
+  | 'on_command'
+  | 'on_keyword'
+  | 'auto_roll'
+  | 'cd_watcher'
+  | 'periodic';
+export type AutomationEffectType =
+  | 'remind_cd'
+  | 'remind_custom'
+  | 'run_command'
+  | 'reply_text'
+  | 'roll_cards'
+  | 'watch_cd';
+
+export interface UserAutomationRecord {
+  id: number;
+  chatId: string;
+  ownerUserId: string;
+  targetUserId: string; // canonical userId or '*' (admin-only)
+  userJid: string;
+  username: string;
+  triggerType: AutomationTriggerType;
+  triggerValue: string;
+  delayMs: number;
+  effectType: AutomationEffectType;
+  effectPayload: string;
+  expiresAt: number; // 0 = indefinite
+  lastRunAt: number;
+  createdAt: number;
+  enabled: boolean;
 }
 
 export interface GroupStyleTermRecord {
@@ -275,6 +341,7 @@ export class BotDatabase {
         last_roll_reset INTEGER NOT NULL DEFAULT 0,
         last_claim_at INTEGER NOT NULL DEFAULT 0,
         coins INTEGER NOT NULL DEFAULT 1000,
+        last_daily_key TEXT NOT NULL DEFAULT '',
         PRIMARY KEY (chat_id, user_phone)
       );
 
@@ -302,6 +369,75 @@ export class BotDatabase {
       CREATE INDEX IF NOT EXISTS idx_user_memory_facts_chat
         ON user_memory_facts (chat_id, updated_at DESC);
 
+      CREATE TABLE IF NOT EXISTS admin_rules (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        chat_id TEXT NOT NULL,
+        rule_type TEXT NOT NULL,
+        target_user_id TEXT NOT NULL,
+        trigger_value TEXT NOT NULL,
+        threshold_count INTEGER NOT NULL DEFAULT 1,
+        window_ms INTEGER NOT NULL DEFAULT 86400000,
+        action_type TEXT NOT NULL,
+        action_duration_ms INTEGER NOT NULL DEFAULT 1800000,
+        created_by TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_admin_rules_chat_enabled
+        ON admin_rules (chat_id, enabled, id ASC);
+
+      CREATE TABLE IF NOT EXISTS command_usage_log (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        chat_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        command TEXT NOT NULL,
+        used_at INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_cmd_usage_lookup
+        ON command_usage_log (chat_id, user_id, command, used_at DESC);
+
+      CREATE TABLE IF NOT EXISTS user_reminders (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        chat_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        user_jid TEXT NOT NULL,
+        username TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        message TEXT NOT NULL,
+        fire_at INTEGER NOT NULL,
+        created_at INTEGER NOT NULL,
+        fired INTEGER NOT NULL DEFAULT 0
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_user_reminders_due
+        ON user_reminders (fired, fire_at ASC);
+
+      CREATE INDEX IF NOT EXISTS idx_user_reminders_owner
+        ON user_reminders (user_id, fired, fire_at ASC);
+
+      CREATE TABLE IF NOT EXISTS user_automations (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        chat_id TEXT NOT NULL,
+        owner_user_id TEXT NOT NULL,
+        target_user_id TEXT NOT NULL,
+        user_jid TEXT NOT NULL DEFAULT '',
+        username TEXT NOT NULL DEFAULT '',
+        trigger_type TEXT NOT NULL,
+        trigger_value TEXT NOT NULL,
+        delay_ms INTEGER NOT NULL DEFAULT 0,
+        effect_type TEXT NOT NULL,
+        effect_payload TEXT NOT NULL,
+        expires_at INTEGER NOT NULL DEFAULT 0,
+        last_run_at INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_user_automations_lookup
+        ON user_automations (chat_id, enabled, trigger_type, id ASC);
+
       CREATE TABLE IF NOT EXISTS chat_messages (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         chat_id TEXT NOT NULL,
@@ -326,6 +462,27 @@ export class BotDatabase {
     }
     if (!userCols.some((c) => c.name === 'username_lower')) {
       this.db.exec('ALTER TABLE users ADD COLUMN username_lower TEXT;');
+    }
+
+    const autoCols = this.db.prepare('PRAGMA table_info(user_automations)').all() as Array<{ name: string }>;
+    if (!autoCols.some((c) => c.name === 'user_jid')) {
+      this.db.exec("ALTER TABLE user_automations ADD COLUMN user_jid TEXT NOT NULL DEFAULT '';");
+    }
+    if (!autoCols.some((c) => c.name === 'username')) {
+      this.db.exec("ALTER TABLE user_automations ADD COLUMN username TEXT NOT NULL DEFAULT '';");
+    }
+    if (!autoCols.some((c) => c.name === 'expires_at')) {
+      this.db.exec('ALTER TABLE user_automations ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0;');
+    }
+    if (!autoCols.some((c) => c.name === 'last_run_at')) {
+      this.db.exec('ALTER TABLE user_automations ADD COLUMN last_run_at INTEGER NOT NULL DEFAULT 0;');
+    }
+
+    const gachaStateCols = this.db
+      .prepare('PRAGMA table_info(group_gacha_state)')
+      .all() as Array<{ name: string }>;
+    if (!gachaStateCols.some((c) => c.name === 'last_daily_key')) {
+      this.db.exec("ALTER TABLE group_gacha_state ADD COLUMN last_daily_key TEXT NOT NULL DEFAULT '';");
     }
 
     // Migrate any legacy phone JIDs (`549...@s.whatsapp.net`) to canonical phone-digit IDs
@@ -1328,7 +1485,7 @@ export class BotDatabase {
     const canonical = normalizeCanonicalUserId(userPhone);
     const row = this.db
       .prepare(
-        `SELECT chat_id, user_phone, rolls_left, last_roll_reset, last_claim_at, coins
+        `SELECT chat_id, user_phone, rolls_left, last_roll_reset, last_claim_at, coins, last_daily_key
          FROM group_gacha_state WHERE chat_id = ? AND user_phone = ?`,
       )
       .get(chatId, canonical) as
@@ -1339,6 +1496,7 @@ export class BotDatabase {
           last_roll_reset: number;
           last_claim_at: number;
           coins: number;
+          last_daily_key: string;
         }
       | undefined;
     if (!row) {
@@ -1349,6 +1507,7 @@ export class BotDatabase {
         lastRollReset: 0,
         lastClaimAt: 0,
         coins: DEFAULT_GACHA_STARTING_COINS,
+        lastDailyKey: '',
       };
     }
     return {
@@ -1358,7 +1517,55 @@ export class BotDatabase {
       lastRollReset: row.last_roll_reset,
       lastClaimAt: row.last_claim_at,
       coins: row.coins,
+      lastDailyKey: row.last_daily_key ?? '',
     };
+  }
+
+  claimDailyRewardAtomically(params: {
+    chatId: string;
+    userPhone: string;
+    cycleKey: string;
+    rewardCoins: number;
+    maxRolls?: number;
+  }):
+    | { status: 'claimed'; rewardCoins: number; newCoins: number }
+    | { status: 'already_claimed'; currentCoins: number } {
+    const canonical = normalizeCanonicalUserId(params.userPhone);
+    const maxRolls = params.maxRolls ?? 3;
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      const state = this.getUserGachaState(params.chatId, canonical, maxRolls);
+      if (state.lastDailyKey === params.cycleKey) {
+        this.db.exec('COMMIT;');
+        return { status: 'already_claimed', currentCoins: state.coins };
+      }
+
+      const newCoins = state.coins + params.rewardCoins;
+      this.db
+        .prepare(
+          `INSERT INTO group_gacha_state (
+            chat_id, user_phone, rolls_left, last_roll_reset, last_claim_at, coins, last_daily_key
+          ) VALUES (?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(chat_id, user_phone) DO UPDATE SET
+            coins = excluded.coins,
+            last_daily_key = excluded.last_daily_key`,
+        )
+        .run(
+          params.chatId,
+          canonical,
+          state.rollsLeft,
+          state.lastRollReset,
+          state.lastClaimAt,
+          newCoins,
+          params.cycleKey,
+        );
+
+      this.db.exec('COMMIT;');
+      return { status: 'claimed', rewardCoins: params.rewardCoins, newCoins };
+    } catch (err) {
+      this.db.exec('ROLLBACK;');
+      throw err;
+    }
   }
 
   consumeGachaRollAtomically(
@@ -1782,6 +1989,457 @@ export class BotDatabase {
       this.db.exec('ROLLBACK;');
       throw err;
     }
+  }
+
+  // --- Admin automation rules (persistent, enforced deterministically in code) ---
+
+  createAdminRule(params: {
+    chatId: string;
+    ruleType: AdminRuleType;
+    targetUserId: string;
+    triggerValue: string;
+    thresholdCount: number;
+    windowMs: number;
+    actionType: AdminRuleActionType;
+    actionDurationMs: number;
+    createdBy: string;
+    createdAt: number;
+  }): AdminRuleRecord {
+    const res = this.db
+      .prepare(
+        `INSERT INTO admin_rules (
+          chat_id, rule_type, target_user_id, trigger_value, threshold_count,
+          window_ms, action_type, action_duration_ms, created_by, created_at, enabled
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+      )
+      .run(
+        params.chatId,
+        params.ruleType,
+        params.targetUserId,
+        params.triggerValue,
+        params.thresholdCount,
+        params.windowMs,
+        params.actionType,
+        params.actionDurationMs,
+        params.createdBy,
+        params.createdAt,
+      );
+    return {
+      id: Number(res.lastInsertRowid),
+      chatId: params.chatId,
+      ruleType: params.ruleType,
+      targetUserId: params.targetUserId,
+      triggerValue: params.triggerValue,
+      thresholdCount: params.thresholdCount,
+      windowMs: params.windowMs,
+      actionType: params.actionType,
+      actionDurationMs: params.actionDurationMs,
+      createdBy: params.createdBy,
+      createdAt: params.createdAt,
+      enabled: true,
+    };
+  }
+
+  listAdminRules(chatId?: string): AdminRuleRecord[] {
+    type RawRuleRow = {
+      id: number;
+      chat_id: string;
+      rule_type: string;
+      target_user_id: string;
+      trigger_value: string;
+      threshold_count: number;
+      window_ms: number;
+      action_type: string;
+      action_duration_ms: number;
+      created_by: string;
+      created_at: number;
+      enabled: number;
+    };
+
+    const rows = (
+      chatId
+        ? this.db
+            .prepare(
+              `SELECT * FROM admin_rules
+               WHERE enabled = 1 AND (chat_id = ? OR chat_id = '*')
+               ORDER BY id ASC`,
+            )
+            .all(chatId)
+        : this.db
+            .prepare('SELECT * FROM admin_rules WHERE enabled = 1 ORDER BY id ASC')
+            .all()
+    ) as RawRuleRow[];
+
+    return rows.map((r) => ({
+      id: r.id,
+      chatId: r.chat_id,
+      ruleType: r.rule_type as AdminRuleType,
+      targetUserId: r.target_user_id,
+      triggerValue: r.trigger_value,
+      thresholdCount: r.threshold_count,
+      windowMs: r.window_ms,
+      actionType: r.action_type as AdminRuleActionType,
+      actionDurationMs: r.action_duration_ms,
+      createdBy: r.created_by,
+      createdAt: r.created_at,
+      enabled: r.enabled === 1,
+    }));
+  }
+
+  deleteAdminRule(ruleId: number): boolean {
+    const res = this.db.prepare('DELETE FROM admin_rules WHERE id = ?').run(ruleId);
+    return Number(res.changes) > 0;
+  }
+
+  // --- Command usage log (for admin `cmd_limit` rules) ---
+
+  recordCommandUsage(chatId: string, userId: string, command: string, usedAt: number): void {
+    const canonical = normalizeCanonicalUserId(userId);
+    this.db
+      .prepare(
+        `INSERT INTO command_usage_log (chat_id, user_id, command, used_at)
+         VALUES (?, ?, ?, ?)`,
+      )
+      .run(chatId, canonical, command.toLowerCase(), usedAt);
+  }
+
+  countCommandUsageSince(
+    chatId: string,
+    userId: string,
+    command: string,
+    sinceMs: number,
+  ): number {
+    const canonical = normalizeCanonicalUserId(userId);
+    const row = (
+      chatId === '*'
+        ? this.db
+            .prepare(
+              `SELECT COUNT(*) AS cnt FROM command_usage_log
+               WHERE user_id = ? AND command = ? AND used_at >= ?`,
+            )
+            .get(canonical, command.toLowerCase(), sinceMs)
+        : this.db
+            .prepare(
+              `SELECT COUNT(*) AS cnt FROM command_usage_log
+               WHERE chat_id = ? AND user_id = ? AND command = ? AND used_at >= ?`,
+            )
+            .get(chatId, canonical, command.toLowerCase(), sinceMs)
+    ) as { cnt: number } | undefined;
+    return Number(row?.cnt ?? 0);
+  }
+
+  pruneOldCommandUsageLogs(olderThanMs: number): void {
+    this.db.prepare('DELETE FROM command_usage_log WHERE used_at < ?').run(olderThanMs);
+  }
+
+  // --- User reminders (cooldown alerts & scheduled bot tasks) ---
+
+  createUserReminder(params: {
+    chatId: string;
+    userId: string;
+    userJid: string;
+    username: string;
+    kind: UserReminderKind;
+    message: string;
+    fireAt: number;
+    createdAt: number;
+  }): UserReminderRecord {
+    const canonical = normalizeCanonicalUserId(params.userId);
+    const res = this.db
+      .prepare(
+        `INSERT INTO user_reminders (
+          chat_id, user_id, user_jid, username, kind, message, fire_at, created_at, fired
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)`,
+      )
+      .run(
+        params.chatId,
+        canonical,
+        params.userJid,
+        params.username,
+        params.kind,
+        params.message,
+        params.fireAt,
+        params.createdAt,
+      );
+    return {
+      id: Number(res.lastInsertRowid),
+      chatId: params.chatId,
+      userId: canonical,
+      userJid: params.userJid,
+      username: params.username,
+      kind: params.kind,
+      message: params.message,
+      fireAt: params.fireAt,
+      createdAt: params.createdAt,
+      fired: false,
+    };
+  }
+
+  listPendingUserReminders(userId: string, chatId?: string): UserReminderRecord[] {
+    const canonical = normalizeCanonicalUserId(userId);
+    type RawRemRow = {
+      id: number;
+      chat_id: string;
+      user_id: string;
+      user_jid: string;
+      username: string;
+      kind: string;
+      message: string;
+      fire_at: number;
+      created_at: number;
+      fired: number;
+    };
+    const rows = (
+      chatId
+        ? this.db
+            .prepare(
+              `SELECT * FROM user_reminders
+               WHERE user_id = ? AND chat_id = ? AND fired = 0
+               ORDER BY fire_at ASC, id ASC`,
+            )
+            .all(canonical, chatId)
+        : this.db
+            .prepare(
+              `SELECT * FROM user_reminders
+               WHERE user_id = ? AND fired = 0
+               ORDER BY fire_at ASC, id ASC`,
+            )
+            .all(canonical)
+    ) as RawRemRow[];
+
+    return rows.map((r) => ({
+      id: r.id,
+      chatId: r.chat_id,
+      userId: r.user_id,
+      userJid: r.user_jid,
+      username: r.username,
+      kind: r.kind as UserReminderKind,
+      message: r.message,
+      fireAt: r.fire_at,
+      createdAt: r.created_at,
+      fired: r.fired === 1,
+    }));
+  }
+
+  claimDueRemindersAtomically(now: number, limit = 20): UserReminderRecord[] {
+    type RawRemRow = {
+      id: number;
+      chat_id: string;
+      user_id: string;
+      user_jid: string;
+      username: string;
+      kind: string;
+      message: string;
+      fire_at: number;
+      created_at: number;
+      fired: number;
+    };
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      const rows = this.db
+        .prepare(
+          `SELECT * FROM user_reminders
+           WHERE fired = 0 AND fire_at <= ?
+           ORDER BY fire_at ASC, id ASC
+           LIMIT ?`,
+        )
+        .all(now, limit) as RawRemRow[];
+
+      if (rows.length > 0) {
+        const ids = rows.map((r) => r.id);
+        const placeholders = ids.map(() => '?').join(',');
+        this.db
+          .prepare(`UPDATE user_reminders SET fired = 1 WHERE id IN (${placeholders})`)
+          .run(...ids);
+      }
+
+      this.db.exec('COMMIT;');
+      return rows.map((r) => ({
+        id: r.id,
+        chatId: r.chat_id,
+        userId: r.user_id,
+        userJid: r.user_jid,
+        username: r.username,
+        kind: r.kind as UserReminderKind,
+        message: r.message,
+        fireAt: r.fire_at,
+        createdAt: r.created_at,
+        fired: true,
+      }));
+    } catch (err) {
+      this.db.exec('ROLLBACK;');
+      throw err;
+    }
+  }
+
+  deleteUserReminder(userId: string, reminderId: number): boolean {
+    const canonical = normalizeCanonicalUserId(userId);
+    const res = this.db
+      .prepare('DELETE FROM user_reminders WHERE id = ? AND user_id = ? AND fired = 0')
+      .run(reminderId, canonical);
+    return Number(res.changes) > 0;
+  }
+
+  // --- Universal persistent user/admin automations (triggers & loops across all bot functions) ---
+
+  createUserAutomation(params: {
+    chatId: string;
+    ownerUserId: string;
+    targetUserId: string;
+    userJid?: string;
+    username?: string;
+    triggerType: AutomationTriggerType;
+    triggerValue: string;
+    delayMs: number;
+    effectType: AutomationEffectType;
+    effectPayload: string;
+    expiresAt?: number;
+    lastRunAt?: number;
+    createdAt: number;
+  }): UserAutomationRecord {
+    const owner = normalizeCanonicalUserId(params.ownerUserId);
+    const target = params.targetUserId === '*' ? '*' : normalizeCanonicalUserId(params.targetUserId);
+    const userJid = params.userJid ?? `${owner}@s.whatsapp.net`;
+    const username = params.username ?? owner;
+    const expiresAt = params.expiresAt ?? 0;
+    const lastRunAt = params.lastRunAt ?? 0;
+    const res = this.db
+      .prepare(
+        `INSERT INTO user_automations (
+          chat_id, owner_user_id, target_user_id, user_jid, username,
+          trigger_type, trigger_value, delay_ms, effect_type, effect_payload,
+          expires_at, last_run_at, created_at, enabled
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+      )
+      .run(
+        params.chatId,
+        owner,
+        target,
+        userJid,
+        username,
+        params.triggerType,
+        params.triggerValue,
+        params.delayMs,
+        params.effectType,
+        params.effectPayload,
+        expiresAt,
+        lastRunAt,
+        params.createdAt,
+      );
+
+    return {
+      id: Number(res.lastInsertRowid),
+      chatId: params.chatId,
+      ownerUserId: owner,
+      targetUserId: target,
+      userJid,
+      username,
+      triggerType: params.triggerType,
+      triggerValue: params.triggerValue,
+      delayMs: params.delayMs,
+      effectType: params.effectType,
+      effectPayload: params.effectPayload,
+      expiresAt,
+      lastRunAt,
+      createdAt: params.createdAt,
+      enabled: true,
+    };
+  }
+
+  listUserAutomations(filters?: {
+    chatId?: string;
+    ownerUserId?: string;
+    triggerType?: AutomationTriggerType;
+    now?: number;
+  }): UserAutomationRecord[] {
+    if (typeof filters?.now === 'number' && filters.now > 0) {
+      this.db
+        .prepare('DELETE FROM user_automations WHERE expires_at > 0 AND expires_at <= ?')
+        .run(filters.now);
+    }
+
+    type RawAutoRow = {
+      id: number;
+      chat_id: string;
+      owner_user_id: string;
+      target_user_id: string;
+      user_jid: string;
+      username: string;
+      trigger_type: string;
+      trigger_value: string;
+      delay_ms: number;
+      effect_type: string;
+      effect_payload: string;
+      expires_at: number;
+      last_run_at: number;
+      created_at: number;
+      enabled: number;
+    };
+
+    const clauses = ['enabled = 1'];
+    const args: unknown[] = [];
+    if (filters?.chatId) {
+      clauses.push("(chat_id = ? OR chat_id = '*')");
+      args.push(filters.chatId);
+    }
+    if (filters?.ownerUserId) {
+      clauses.push('owner_user_id = ?');
+      args.push(normalizeCanonicalUserId(filters.ownerUserId));
+    }
+    if (filters?.triggerType) {
+      clauses.push('trigger_type = ?');
+      args.push(filters.triggerType);
+    }
+
+    const rows = this.db
+      .prepare(`SELECT * FROM user_automations WHERE ${clauses.join(' AND ')} ORDER BY id ASC`)
+      .all(...(args as string[])) as RawAutoRow[];
+
+    return rows.map((r) => ({
+      id: r.id,
+      chatId: r.chat_id,
+      ownerUserId: r.owner_user_id,
+      targetUserId: r.target_user_id,
+      userJid: r.user_jid || `${r.owner_user_id}@s.whatsapp.net`,
+      username: r.username || r.owner_user_id,
+      triggerType: r.trigger_type as AutomationTriggerType,
+      triggerValue: r.trigger_value,
+      delayMs: r.delay_ms,
+      effectType: r.effect_type as AutomationEffectType,
+      effectPayload: r.effect_payload,
+      expiresAt: r.expires_at ?? 0,
+      lastRunAt: r.last_run_at ?? 0,
+      createdAt: r.created_at,
+      enabled: r.enabled === 1,
+    }));
+  }
+
+  updateUserAutomationLastRun(automationId: number, lastRunAt: number): void {
+    this.db
+      .prepare('UPDATE user_automations SET last_run_at = ? WHERE id = ?')
+      .run(lastRunAt, automationId);
+  }
+
+  deleteAllUserAutomations(ownerUserId: string, chatId?: string): number {
+    const owner = normalizeCanonicalUserId(ownerUserId);
+    const res = chatId
+      ? this.db
+          .prepare('DELETE FROM user_automations WHERE owner_user_id = ? AND chat_id = ?')
+          .run(owner, chatId)
+      : this.db.prepare('DELETE FROM user_automations WHERE owner_user_id = ?').run(owner);
+    return Number(res.changes);
+  }
+
+  deleteUserAutomation(automationId: number, ownerUserId?: string): boolean {
+    if (ownerUserId) {
+      const owner = normalizeCanonicalUserId(ownerUserId);
+      const res = this.db
+        .prepare('DELETE FROM user_automations WHERE id = ? AND owner_user_id = ?')
+        .run(automationId, owner);
+      return Number(res.changes) > 0;
+    }
+    const res = this.db.prepare('DELETE FROM user_automations WHERE id = ?').run(automationId);
+    return Number(res.changes) > 0;
   }
 
   close(): void {

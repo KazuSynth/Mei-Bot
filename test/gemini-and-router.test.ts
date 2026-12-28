@@ -410,7 +410,10 @@ describe('GeminiChatService & MessageRouter End-to-End Flow', () => {
       text: '.newchat',
     });
     await router.handleMessage(blockedReset.msg);
-    assert.equal(db.getChatSession(groupId)?.lastInteractionId, 'gweb:["cid_g","rid_g","rcid_g"]');
+    assert.equal(
+      db.getChatSession(groupId)?.lastInteractionId?.endsWith(':["cid_g","rid_g","rcid_g"]'),
+      true,
+    );
     assert.equal(db.getRecentMessages(groupId).length, 5); // 1 ambient + 4 turns
 
     // 6) `.user` updates a persistent custom nickname that isn't overwritten by WhatsApp pushName

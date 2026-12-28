@@ -52,6 +52,89 @@ export const GACHA_DROP_EXPIRY_MS = 30 * 60 * 1000; // 30 minutes
 export const GACHA_ROLLER_PROTECTION_MS = 2 * 60 * 1000; // 2 minutes
 export const GACHA_TRADE_EXPIRY_MS = 60 * 1000; // 60 seconds
 export const GACHA_SALE_EXPIRY_MS = 60 * 1000; // 60 seconds
+export const GACHA_DAILY_MIN_COINS = 500;
+export const GACHA_DAILY_MAX_COINS = 10_000;
+
+const VENEZUELA_RESET_SHIFT_MS = 9 * 60 * 60 * 1000; // UTC-4 (Venezuela) + 5h (05:00 AM VET reset) = UTC-9
+const ONE_DAY_MS = 24 * 60 * 60 * 1000;
+
+const DAILY_MISSION_PROMPTS: readonly string[] = [
+  'Entrenaste a tu equipo en las rutas de Teselia',
+  'Completaste el encargo diario del Centro Pokémon',
+  'Ganaste un combate rápido en el Metro Batalla',
+  'Exploraste el Bosque Azulejo en busca de tesoros',
+  'Ayudaste a la Profesora Encina con su investigación',
+  'Desafiaste a un entrenador en Ciudad Mayólica',
+  'Encontraste un cofre olvidado en las Ruinas Submarinas',
+];
+
+/**
+ * Returns the current daily mission cycle key (`YYYY-MM-DD`) and exact ms until the
+ * next reset at 05:00 AM Venezuela time (America/Caracas, fixed UTC-4, no DST).
+ */
+export function getVenezuelaDailyCycleInfo(nowMs: number): {
+  cycleKey: string;
+  nextResetInMs: number;
+} {
+  const shifted = nowMs - VENEZUELA_RESET_SHIFT_MS;
+  const cycleKey = new Date(shifted).toISOString().slice(0, 10);
+  const elapsedInCycle = ((shifted % ONE_DAY_MS) + ONE_DAY_MS) % ONE_DAY_MS;
+  const nextResetInMs = ONE_DAY_MS - elapsedInCycle;
+  return { cycleKey, nextResetInMs };
+}
+
+/**
+ * Rolls a weighted daily mission coin reward between 500 and 10,000 (in clean 50-coin steps),
+ * where higher rewards are progressively rarer:
+ * - 50%: 500 – 1,200 🪙
+ * - 28%: 1,250 – 2,500 🪙
+ * - 14%: 2,550 – 4,500 🪙
+ * -  6%: 4,550 – 7,000 🪙
+ * -  2%: 7,050 – 10,000 🪙 (Jackpot!)
+ */
+export function rollDailyRewardCoins(
+  randomIntFn: (min: number, maxExclusive: number) => number = (min, max) => randomInt(min, max),
+): { coins: number; tierLabel: string; tierEmoji: string } {
+  const bucket = randomIntFn(0, 100);
+  let minSteps: number;
+  let maxSteps: number;
+  let tierLabel: string;
+  let tierEmoji: string;
+
+  if (bucket < 50) {
+    minSteps = 10; // 500
+    maxSteps = 24; // 1,200
+    tierLabel = 'Estándar';
+    tierEmoji = '⚪';
+  } else if (bucket < 78) {
+    minSteps = 25; // 1,250
+    maxSteps = 50; // 2,500
+    tierLabel = 'Buena racha';
+    tierEmoji = '🔵';
+  } else if (bucket < 92) {
+    minSteps = 51; // 2,550
+    maxSteps = 90; // 4,500
+    tierLabel = 'Épica';
+    tierEmoji = '🟣';
+  } else if (bucket < 98) {
+    minSteps = 91; // 4,550
+    maxSteps = 140; // 7,000
+    tierLabel = 'Legendaria';
+    tierEmoji = '🟡';
+  } else {
+    minSteps = 141; // 7,050
+    maxSteps = 200; // 10,000
+    tierLabel = '¡JACKPOT MÍTICO!';
+    tierEmoji = '🔴';
+  }
+
+  const steps = randomIntFn(minSteps, maxSteps + 1);
+  return {
+    coins: Math.min(GACHA_DAILY_MAX_COINS, Math.max(GACHA_DAILY_MIN_COINS, steps * 50)),
+    tierLabel,
+    tierEmoji,
+  };
+}
 
 /**
  * Maximum allowed P2P sale price: up to 3x the card's base coin value
@@ -489,9 +572,27 @@ export interface CooldownStatus {
   rollResetInMs: number;
   claimReady: boolean;
   claimRetryAfterMs: number;
+  dailyReady: boolean;
+  dailyResetInMs: number;
   coins: number;
   noCdMode: boolean;
 }
+
+export type DailyClaimOutcome =
+  | {
+      status: 'claimed';
+      rewardCoins: number;
+      newCoins: number;
+      tierLabel: string;
+      tierEmoji: string;
+      missionText: string;
+      nextResetInMs: number;
+    }
+  | {
+      status: 'already_claimed';
+      currentCoins: number;
+      nextResetInMs: number;
+    };
 
 export type ProposeTradeOutcome =
   | { status: 'proposed'; trade: PendingTradeProposal }
@@ -650,6 +751,8 @@ export class GachaService {
     const now = this.now();
     const state = this.db.getUserGachaState(chatId, canonical, GACHA_MAX_ROLLS);
     const noCdMode = this.isNoCdMode();
+    const dailyCycle = getVenezuelaDailyCycleInfo(now);
+    const dailyReady = state.lastDailyKey !== dailyCycle.cycleKey;
 
     if (noCdMode) {
       return {
@@ -658,6 +761,8 @@ export class GachaService {
         rollResetInMs: 0,
         claimReady: true,
         claimRetryAfterMs: 0,
+        dailyReady,
+        dailyResetInMs: dailyReady ? 0 : dailyCycle.nextResetInMs,
         coins: state.coins,
         noCdMode: true,
       };
@@ -685,8 +790,47 @@ export class GachaService {
       rollResetInMs,
       claimReady,
       claimRetryAfterMs,
+      dailyReady,
+      dailyResetInMs: dailyReady ? 0 : dailyCycle.nextResetInMs,
       coins: state.coins,
       noCdMode: false,
+    };
+  }
+
+  claimDailyMission(chatId: string, userPhone: string): DailyClaimOutcome {
+    const canonical = normalizeCanonicalUserId(userPhone);
+    const now = this.now();
+    const { cycleKey, nextResetInMs } = getVenezuelaDailyCycleInfo(now);
+    const rolled = rollDailyRewardCoins(this.randomIntFn);
+
+    const res = this.db.claimDailyRewardAtomically({
+      chatId,
+      userPhone: canonical,
+      cycleKey,
+      rewardCoins: rolled.coins,
+      maxRolls: GACHA_MAX_ROLLS,
+    });
+
+    if (res.status === 'already_claimed') {
+      return {
+        status: 'already_claimed',
+        currentCoins: res.currentCoins,
+        nextResetInMs,
+      };
+    }
+
+    const missionText =
+      DAILY_MISSION_PROMPTS[this.randomIntFn(0, DAILY_MISSION_PROMPTS.length)] ??
+      DAILY_MISSION_PROMPTS[0]!;
+
+    return {
+      status: 'claimed',
+      rewardCoins: res.rewardCoins,
+      newCoins: res.newCoins,
+      tierLabel: rolled.tierLabel,
+      tierEmoji: rolled.tierEmoji,
+      missionText,
+      nextResetInMs,
     };
   }
 

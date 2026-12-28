@@ -15,7 +15,9 @@ import {
   GachaRarity,
   GachaService,
   getMaxPlayerSalePrice,
+  getVenezuelaDailyCycleInfo,
   parseRarityFilter,
+  rollDailyRewardCoins,
   validateCardImageUrl,
 } from '../src/services/gacha-service.ts';
 import { resolveGachaGameByQuery } from '../src/services/gacha-games-catalog.ts';
@@ -1240,6 +1242,54 @@ describe('Anime Gacha Card Collectible System', () => {
     // Second call skips because setting `gacha_rarity_refresh_v4` is already recorded
     const second = await gacha.refreshCachedCardRarities();
     assert.equal(second.skipped, true);
+
+    db.close();
+  });
+
+  it('supports .daily mission (500–10,000 weighted coins) resetting daily at 5:00 AM Venezuela time (UTC-4)', () => {
+    // 2026-12-28 04:59:59 VET = 2026-12-28T08:59:59Z -> still 2026-12-27 cycle (1s until reset)
+    const beforeReset = Date.parse('2026-12-28T08:59:59.000Z');
+    const infoBefore = getVenezuelaDailyCycleInfo(beforeReset);
+    assert.equal(infoBefore.cycleKey, '2026-12-27');
+    assert.equal(infoBefore.nextResetInMs, 1000);
+
+    // 2026-12-28 05:00:00 VET = 2026-12-28T09:00:00Z -> new 2026-12-28 cycle!
+    const atReset = Date.parse('2026-12-28T09:00:00.000Z');
+    const infoAt = getVenezuelaDailyCycleInfo(atReset);
+    assert.equal(infoAt.cycleKey, '2026-12-28');
+    assert.equal(infoAt.nextResetInMs, 24 * 60 * 60 * 1000);
+
+    // Weighted reward stays strictly within [500, 10000] and higher tiers are rarer
+    const lowRoll = rollDailyRewardCoins((min) => min);
+    assert.equal(lowRoll.coins, 500);
+    const jackpotRoll = rollDailyRewardCoins((_min, max) => max - 1);
+    assert.equal(jackpotRoll.coins, 10_000);
+
+    const db = new BotDatabase(':memory:');
+    let now = beforeReset;
+    const gacha = new GachaService({
+      db,
+      logger: createLogger('fatal'),
+      now: () => now,
+      randomIntFn: (min) => min, // 500 coins deterministic
+    });
+
+    const first = gacha.claimDailyMission('g1@g.us', '584140000001');
+    assert.equal(first.status, 'claimed');
+    if (first.status !== 'claimed') return;
+    assert.equal(first.rewardCoins, 500);
+    assert.equal(first.newCoins, 1500); // 1000 starting + 500
+
+    // Same cycle -> blocked
+    const dup = gacha.claimDailyMission('g1@g.us', '584140000001');
+    assert.equal(dup.status, 'already_claimed');
+
+    // Cross 5:00 AM Venezuela time -> unlocked again!
+    now = atReset;
+    const nextDay = gacha.claimDailyMission('g1@g.us', '584140000001');
+    assert.equal(nextDay.status, 'claimed');
+    if (nextDay.status !== 'claimed') return;
+    assert.equal(nextDay.newCoins, 2000);
 
     db.close();
   });

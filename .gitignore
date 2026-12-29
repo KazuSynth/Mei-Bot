@@ -14,3 +14,9 @@ runtime/
 Thumbs.db
 __pycache__/
 *.pyc
+
+# Local agent orchestration, session status & generated PDFs
+.agents/
+AGENTS.md
+ESTADO.md
+docs/*.pdf

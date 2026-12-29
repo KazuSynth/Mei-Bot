@@ -390,13 +390,32 @@ export function parseMeiAiActions(rawReply: string): ParsedMeiAiReply {
         }
         break;
       case 'ADMIN_BAN': {
-        const sepIdx = rawParam.includes('|') ? rawParam.indexOf('|') : rawParam.indexOf(':');
-        if (sepIdx > 0) {
-          const target = sanitizeActionParam(rawParam.slice(0, sepIdx));
-          const duration = sanitizeActionParam(rawParam.slice(sepIdx + 1));
-          if (target && duration) {
-            parsed = { type: 'admin_ban', target, duration };
+        let target = '';
+        let duration = '';
+        const pipeIdx = rawParam.indexOf('|');
+        if (pipeIdx > 0) {
+          target = sanitizeActionParam(rawParam.slice(0, pipeIdx));
+          duration = sanitizeActionParam(rawParam.slice(pipeIdx + 1));
+        } else {
+          const colonIdx = rawParam.lastIndexOf(':');
+          if (colonIdx > 0 && !rawParam.slice(colonIdx + 1).includes('@')) {
+            const beforeColon = sanitizeActionParam(rawParam.slice(0, colonIdx));
+            const afterColon = sanitizeActionParam(rawParam.slice(colonIdx + 1));
+            if (beforeColon && afterColon) {
+              target = beforeColon;
+              duration = afterColon;
+            }
           }
+          if (!target || !duration) {
+            const wsMatch = /^(.+?)\s+(\d+\s*[a-z]+)$/i.exec(rawParam);
+            if (wsMatch) {
+              target = sanitizeActionParam(wsMatch[1] ?? '');
+              duration = sanitizeActionParam(wsMatch[2] ?? '');
+            }
+          }
+        }
+        if (target && duration) {
+          parsed = { type: 'admin_ban', target, duration };
         }
         break;
       }
@@ -514,6 +533,7 @@ export function parseMeiAiActions(rawReply: string): ParsedMeiAiReply {
 
   const cleanText = rawReply
     .replace(ACTION_TAG_REGEX, '')
+    .replace(/`*\[{1,2}\s*ACTION(?:\s*:[^\]]*|\s*)$/i, '')
     .replace(/[ \t]{2,}/g, ' ')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
@@ -552,6 +572,44 @@ export function inferFallbackActionsFromPrompt(params: {
     /\b(descarg\w*|baja\w*|pasa\w*|trae\w*|video|tiktok|reel|youtube|short)\b/.test(norm)
   ) {
     return [{ type: 'download_video', url: params.extractedUrl }];
+  }
+
+  // 2b) Cancel active automations / auto-rolls ("para/deten/cancela/apaga mis autos / auto-tiradas / automatizaciones / bucles")
+  if (
+    /\b(para\w*|deten\w*|cancela\w*|apaga\w*|desactiva\w*)\b/.test(norm) &&
+    /\b(mis\s+)?(autos?|auto[\s-]?tiradas?|automatizaciones|bucles?)\b/.test(norm)
+  ) {
+    return [{ type: 'cancel_autos' }];
+  }
+
+  // 2c) List active automations ("muestra/ver/lista mis autos / automatizaciones / bucles")
+  if (
+    /\b(muestr\w*|enseñ\w*|ensen\w*|ver|lista\w*|dime|cuales)\b/.test(norm) &&
+    /\b(mis\s+)?(autos?|auto[\s-]?tiradas?|automatizaciones|bucles?)\b/.test(norm)
+  ) {
+    return [{ type: 'list_autos' }];
+  }
+
+  // 2d) Accept pending trade or P2P sale ("acepto el trade / acepta el intercambio / acepto la oferta / acepto la compra")
+  if (
+    /\bacept(?:o|a)\s+(?:el\s+(?:trade|intercambio|cambio)|la\s+(?:oferta|compra|venta))\b/.test(norm)
+  ) {
+    return [{ type: 'user_accept' }];
+  }
+
+  // 2e) Periodic reminder ("recuerdame/avisame cada <N> <m/h/d> <mensaje>")
+  const periodicMatch =
+    /\b(?:recuerd\w*|recorda\w*|avis\w*|notific\w*)\s+cada\s+(\d+\s*(?:m(?:in(?:utos?)?)?|h(?:oras?)?|d(?:ias?)?))\s+(.{2,160})$/.exec(
+      norm,
+    );
+  if (periodicMatch) {
+    const rawInterval = (periodicMatch[1] ?? '').replace(/\s+/g, '');
+    const intervalMatch = /^(\d+)([mhd])/i.exec(rawInterval);
+    const interval = intervalMatch ? `${intervalMatch[1]}${intervalMatch[2]!.toLowerCase()}` : rawInterval;
+    const message = sanitizeActionParam(periodicMatch[2] ?? '');
+    if (interval && message) {
+      return [{ type: 'auto_periodic', interval, duration: 'siempre', message }];
+    }
   }
 
   // 3) Auto-roll loop ("hacer mis tiradas por mi ... automatica")

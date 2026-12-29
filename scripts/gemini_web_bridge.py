@@ -24,6 +24,7 @@ import re
 import signal
 import ssl
 import threading
+import time
 import urllib.parse
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -58,6 +59,9 @@ BRIDGE_HOST = "127.0.0.1"
 BRIDGE_PORT = int(os.environ.get("MEI_GEMINI_WEB_PORT", "8085"))
 BRIDGE_TOKEN = os.environ.get("MEI_GEMINI_WEB_TOKEN", "").strip()
 REFRESH_INTERVAL_SEC = 540  # 9 minutes
+APP_TIMEOUT_SEC = 20
+STREAM_TIMEOUT_SEC = 65
+ROTATE_COOKIES_TIMEOUT_SEC = 10
 
 GEMINI_HOST = "gemini.google.com"
 GEMINI_GENERATE_PATH = (
@@ -76,7 +80,41 @@ MODELS: dict[str, tuple[str, int, str]] = {
 PREFERRED_MODEL_KEY = os.environ.get("MEI_GEMINI_WEB_MODEL", "pro").strip().lower()
 if PREFERRED_MODEL_KEY not in MODELS:
     PREFERRED_MODEL_KEY = "pro"
-PRO_QUOTA_COOLDOWN_SEC = 1800  # 30 min fallback to Flash if free Pro quota hits limit
+PRO_QUOTA_COOLDOWN_SEC = 1800  # 30 min fallback to Flash on real quota/empty-text failure
+PRO_FALLBACK_COOLDOWN_SEC = 180  # 3 min fallback on unknown non-transient Pro error
+
+_SECRET_SNIPPET_RE = re.compile(
+    r'((?:__Secure-[A-Za-z0-9_-]+|SNlM0e|SAPISID|SIDCC)(?:["\']?\s*[:=]\s*["\']?[^\s;"\',}]+)?|Bearer\s+[^\s;"\',}]+)',
+    re.IGNORECASE,
+)
+
+
+def _sanitize_error_snippet(raw_bytes: bytes) -> str:
+    text = raw_bytes.decode("utf-8", errors="ignore")
+    text = re.sub(r"[\x00-\x1f\x7f]+", " ", text)
+    text = re.sub(r"\s{2,}", " ", text).strip()
+    text = _SECRET_SNIPPET_RE.sub("[REDACTED]", text)
+    return text[:120]
+
+
+def _is_transient_error(exc: Exception) -> bool:
+    if isinstance(exc, (TimeoutError, OSError, http.client.HTTPException)):
+        return True
+    msg = str(exc)
+    return "IncompleteRead" in msg or "Respuesta truncada" in msg
+
+
+def _is_auth_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(code in msg for code in ("http_400", "http_401", "http_403", "caducadas", "login"))
+
+
+def _is_quota_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(
+        marker in msg
+        for marker in ("http_429", "1037", "quota", "rate limit", "no devolvió texto")
+    )
 
 CHROME_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -109,9 +147,8 @@ class GeminiWebPureClient:
         self._refresh_thread: threading.Thread | None = None
 
     def _select_model(self) -> tuple[str, str, int, str]:
-        import time as _time
         key = PREFERRED_MODEL_KEY
-        if key == "pro" and _time.time() < self._pro_fallback_until:
+        if key == "pro" and time.time() < self._pro_fallback_until:
             key = "flash"
         model_id, model_num, label = MODELS[key]
         self.active_model_key = key
@@ -121,11 +158,21 @@ class GeminiWebPureClient:
         _, _, _, label = self._select_model()
         return label
 
-    def _get_conn(self) -> http.client.HTTPSConnection:
+    def _get_conn(self, timeout: float = STREAM_TIMEOUT_SEC) -> http.client.HTTPSConnection:
         if self.conn is None:
             self.conn = http.client.HTTPSConnection(
-                GEMINI_HOST, timeout=35, context=self.ssl_ctx
+                GEMINI_HOST, timeout=timeout, context=self.ssl_ctx
             )
+        else:
+            self.conn.timeout = timeout
+            if self.conn.sock is not None:
+                try:
+                    self.conn.sock.settimeout(timeout)
+                except OSError:
+                    self._reset_conn()
+                    self.conn = http.client.HTTPSConnection(
+                        GEMINI_HOST, timeout=timeout, context=self.ssl_ctx
+                    )
         return self.conn
 
     def _reset_conn(self) -> None:
@@ -136,8 +183,8 @@ class GeminiWebPureClient:
                 pass
             self.conn = None
 
-    def _capture_set_cookies(self, resp: http.client.HTTPResponse) -> None:
-        raw_cookies = resp.headers.get_all("Set-Cookie") or []
+    def _apply_set_cookies(self, raw_cookies: list[str]) -> bool:
+        changed = False
         for header in raw_cookies:
             first = header.split(";", 1)[0]
             if "=" not in first:
@@ -148,9 +195,17 @@ class GeminiWebPureClient:
             if not name or not value:
                 continue
             if name == "__Secure-1PSIDTS":
-                self.psidts = value
+                if self.psidts != value:
+                    self.psidts = value
+                    changed = True
             elif name != "__Secure-1PSID":
-                self.extra_cookies[name] = value
+                if self.extra_cookies.get(name) != value:
+                    self.extra_cookies[name] = value
+                    changed = True
+        return changed
+
+    def _capture_set_cookies(self, resp: http.client.HTTPResponse) -> bool:
+        return self._apply_set_cookies(resp.headers.get_all("Set-Cookie") or [])
 
     def _cookie_header(self) -> str:
         merged: dict[str, str] = {"__Secure-1PSID": self.psid}
@@ -180,9 +235,10 @@ class GeminiWebPureClient:
         path: str,
         headers: dict[str, str],
         body: bytes | None = None,
+        timeout: float = STREAM_TIMEOUT_SEC,
     ) -> tuple[int, dict[str, str], bytes]:
         for attempt in range(2):
-            conn = self._get_conn()
+            conn = self._get_conn(timeout=timeout)
             try:
                 conn.request(method, path, body=body, headers=headers)
                 resp = conn.getresponse()
@@ -193,6 +249,12 @@ class GeminiWebPureClient:
                 if resp.will_close:
                     self._reset_conn()
                 return status, {"location": loc}, data
+            except http.client.IncompleteRead as inc:
+                self._reset_conn()
+                if attempt == 1:
+                    raise RuntimeError(
+                        f"Respuesta truncada de Gemini Web (IncompleteRead: {len(inc.partial)} bytes recibidos)."
+                    ) from inc
             except (
                 http.client.HTTPException,
                 OSError,
@@ -204,14 +266,18 @@ class GeminiWebPureClient:
         raise RuntimeError("No se pudo completar la petición HTTPS a Gemini Web.")
 
     def init_session(self) -> None:
-        status, meta, raw = self._request_with_keepalive("GET", "/app", self._headers())
+        status, meta, raw = self._request_with_keepalive(
+            "GET", "/app", self._headers(), timeout=APP_TIMEOUT_SEC
+        )
         if status in (301, 302, 303, 307, 308) and "accounts.google.com" in meta["location"]:
             raise RuntimeError(
                 "Cookies inválidas o caducadas (Google redirigió al login). "
                 "Verifica que __Secure-1PSID termine en punto '.' y actualiza .env."
             )
         if status != 200:
-            raise RuntimeError(f"gemini.google.com/app devolvió HTTP {status}.")
+            snippet = _sanitize_error_snippet(raw)
+            detail = f": {snippet}" if snippet else ""
+            raise RuntimeError(f"gemini.google.com/app devolvió HTTP {status}{detail}.")
 
         html = raw.decode("utf-8", errors="ignore")
         at_match = re.search(r'"SNlM0e":"([^"]+)"', html)
@@ -232,32 +298,41 @@ class GeminiWebPureClient:
         def _loop() -> None:
             while not self._stop_event.wait(REFRESH_INTERVAL_SEC):
                 with self.lock:
+                    cookie_snapshot = self._cookie_header()
+
+                raw_cookies: list[str] = []
+                try:
+                    acc_conn = http.client.HTTPSConnection(
+                        "accounts.google.com",
+                        timeout=ROTATE_COOKIES_TIMEOUT_SEC,
+                        context=self.ssl_ctx,
+                    )
                     try:
-                        acc_conn = http.client.HTTPSConnection(
-                            "accounts.google.com", timeout=15, context=self.ssl_ctx
+                        acc_conn.request(
+                            "POST",
+                            "/RotateCookies",
+                            body=b'[000,"-0000000000000000000"]',
+                            headers={
+                                "Content-Type": "application/json",
+                                "User-Agent": CHROME_UA,
+                                "Cookie": cookie_snapshot,
+                            },
                         )
+                        resp = acc_conn.getresponse()
+                        raw_cookies = resp.headers.get_all("Set-Cookie") or []
+                        resp.read()
+                    finally:
+                        acc_conn.close()
+                except Exception:
+                    raw_cookies = []
+
+                with self.lock:
+                    changed = self._apply_set_cookies(raw_cookies) if raw_cookies else False
+                    if changed or not self.ready or not self.access_token:
                         try:
-                            acc_conn.request(
-                                "POST",
-                                "/RotateCookies",
-                                body=b'[000,"-0000000000000000000"]',
-                                headers={
-                                    "Content-Type": "application/json",
-                                    "User-Agent": CHROME_UA,
-                                    "Cookie": self._cookie_header(),
-                                },
-                            )
-                            resp = acc_conn.getresponse()
-                            self._capture_set_cookies(resp)
-                            resp.read()
-                        finally:
-                            acc_conn.close()
-                    except Exception:
-                        pass
-                    try:
-                        self.init_session()
-                    except Exception:
-                        pass
+                            self.init_session()
+                        except Exception:
+                            pass
 
         self._refresh_thread = threading.Thread(target=_loop, name="gemini-refresh", daemon=True)
         self._refresh_thread.start()
@@ -269,18 +344,46 @@ class GeminiWebPureClient:
     def send_message(
         self, prompt: str, metadata: list[str] | None = None
     ) -> tuple[str, list[str] | None]:
-        import time as _time
         key, model_id, model_num, _label = self._select_model()
         try:
             return self._send_message_with_model(prompt, metadata, model_id, model_num)
         except Exception as exc:
-            # If Pro hits free quota / inconsistency on this account, seamlessly fail over to Flash
+            if _is_auth_error(exc):
+                raise
+
+            # 1) Transient socket/timeout error: reset connection and retry ONCE with same model & metadata
+            if _is_transient_error(exc):
+                self._reset_conn()
+                try:
+                    self.init_session()
+                except Exception:
+                    pass
+                return self._send_message_with_model(prompt, metadata, model_id, model_num)
+
+            # 2) Empty text on first try: re-init session and retry once with same model before cooling down Pro
+            if "no devolvió texto" in str(exc).lower():
+                try:
+                    self._reset_conn()
+                    self.init_session()
+                    return self._send_message_with_model(prompt, metadata, model_id, model_num)
+                except Exception as retry_exc:
+                    if _is_transient_error(retry_exc) or _is_auth_error(retry_exc):
+                        raise
+                    exc = retry_exc
+
+            # 3) Real Pro quota/model failure -> failover to Flash with appropriate cooldown
             if key == "pro":
+                if _is_quota_error(exc):
+                    cooldown = PRO_QUOTA_COOLDOWN_SEC
+                    reason = "cuota/límite"
+                else:
+                    cooldown = PRO_FALLBACK_COOLDOWN_SEC
+                    reason = "error temporal del modelo"
                 print(
-                    f"⚠️ Gemini Pro falló ({exc}); cambiando temporalmente a Gemini Flash...",
+                    f"⚠️ Gemini Pro -> Flash por {cooldown // 60}m ({reason}: {exc})",
                     flush=True,
                 )
-                self._pro_fallback_until = _time.time() + PRO_QUOTA_COOLDOWN_SEC
+                self._pro_fallback_until = time.time() + cooldown
                 self.active_model_key = "flash"
                 flash_id, flash_num, _ = MODELS["flash"]
                 return self._send_message_with_model(prompt, None, flash_id, flash_num)
@@ -358,12 +461,16 @@ class GeminiWebPureClient:
             }
         )
 
-        status, _meta, raw_bytes = self._request_with_keepalive("POST", path, headers, body=body)
+        status, _meta, raw_bytes = self._request_with_keepalive(
+            "POST", path, headers, body=body, timeout=STREAM_TIMEOUT_SEC
+        )
         if status != 200:
-            raise RuntimeError(f"HTTP_{status}")
+            snippet = _sanitize_error_snippet(raw_bytes)
+            detail = f": {snippet}" if snippet else ""
+            raise RuntimeError(f"HTTP_{status}{detail}")
 
         raw = raw_bytes.decode("utf-8", errors="ignore")
-        text: str | None = None
+        best_text = ""
         new_meta: list[str] | None = None
 
         for line in raw.splitlines():
@@ -387,31 +494,52 @@ class GeminiWebPureClient:
                         data = json.loads(part[2])
                     except Exception:
                         continue
-                    if (
-                        isinstance(data, list)
-                        and len(data) >= 5
-                        and isinstance(data[4], list)
-                        and data[4]
-                    ):
+                    if not isinstance(data, list):
+                        continue
+                    cid = (
+                        data[1][0]
+                        if len(data) >= 2 and isinstance(data[1], list) and len(data[1]) > 0
+                        else ""
+                    )
+                    rid = (
+                        data[1][1]
+                        if len(data) >= 2 and isinstance(data[1], list) and len(data[1]) > 1
+                        else ""
+                    )
+                    rcid = ""
+                    if len(data) >= 5 and isinstance(data[4], list) and data[4]:
                         cand = data[4][0]
-                        if (
-                            isinstance(cand, list)
-                            and len(cand) >= 2
-                            and isinstance(cand[1], list)
-                            and cand[1]
-                            and isinstance(cand[1][0], str)
-                        ):
-                            text = cand[1][0]
-                            cid = data[1][0] if isinstance(data[1], list) and len(data[1]) > 0 else ""
-                            rid = data[1][1] if isinstance(data[1], list) and len(data[1]) > 1 else ""
-                            rcid = cand[0] if isinstance(cand[0], str) else ""
-                            if cid:
-                                new_meta = [str(cid), str(rid), str(rcid)]
+                        if isinstance(cand, list):
+                            if len(cand) >= 1 and isinstance(cand[0], str):
+                                rcid = cand[0]
+                            if (
+                                len(cand) >= 2
+                                and isinstance(cand[1], list)
+                                and cand[1]
+                                and isinstance(cand[1][0], str)
+                            ):
+                                cand_text = cand[1][0]
+                                cand_len = len(cand_text.strip())
+                                if cand_len > 0 and cand_len >= len(best_text.strip()):
+                                    best_text = cand_text
+                    if cid:
+                        cid_str = str(cid)
+                        rid_str = (
+                            str(rid)
+                            if rid
+                            else (new_meta[1] if new_meta and new_meta[0] == cid_str else "")
+                        )
+                        rcid_str = (
+                            str(rcid)
+                            if rcid
+                            else (new_meta[2] if new_meta and new_meta[0] == cid_str else "")
+                        )
+                        new_meta = [cid_str, rid_str, rcid_str]
 
-        if not text:
+        if not best_text.strip():
             raise RuntimeError("Gemini Web no devolvió texto (sesión posiblemente expirada).")
 
-        return text.strip(), new_meta
+        return best_text.strip(), new_meta
 
 
 POISONED_LEGACY_PHRASES = (
@@ -569,15 +697,8 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
                     if not is_poisoned_legacy_reply(text):
                         self._send_json(200, {"text": text, "metadata": new_meta})
                         return
-                    print(
-                        f"⚠️ Respuesta contaminada por herramienta Google Tasks en {req_data.get('chat_id')}; re-sembrando sesión...",
-                        flush=True,
-                    )
-                except Exception as exc:
-                    print(
-                        f"⚠️ Sesión web reiniciada para {req_data.get('chat_id')}: {exc}",
-                        flush=True,
-                    )
+                except Exception:
+                    pass
 
             # 2) Fresh persistent web conversation seeded with Mei persona + group memory + SQLite history
             try:
@@ -592,11 +713,9 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(200, {"text": text, "metadata": new_meta})
                 return
             except Exception as exc:
-                err_str = str(exc)
-                print(
-                    f"⚠️ Reintentando sesión Gemini Web tras error ({err_str})...",
-                    flush=True,
-                )
+                if _is_auth_error(exc):
+                    self._send_json(401, {"detail": str(exc)})
+                    return
                 try:
                     client_instance._reset_conn()
                     client_instance.init_session()
@@ -607,13 +726,10 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
                     return
                 except Exception as retry_err:
                     retry_str = str(retry_err)
-                    status_code = (
-                        401
-                        if any(
-                            code in retry_str
-                            for code in ("HTTP_400", "HTTP_401", "HTTP_403", "caducadas", "login")
-                        )
-                        else 502
+                    status_code = 401 if _is_auth_error(retry_err) else 502
+                    print(
+                        f"⚠️ Gemini Web error ({req_data.get('chat_id')}): {retry_str}",
+                        flush=True,
                     )
                     self._send_json(status_code, {"detail": retry_str})
                     return

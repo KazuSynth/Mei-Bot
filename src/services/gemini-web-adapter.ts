@@ -31,9 +31,29 @@ export interface GeminiWebAdapter {
   checkHealth(): Promise<GeminiWebHealth>;
 }
 
-const BRIDGE_REQUEST_TIMEOUT_MS = 90_000;
+const BRIDGE_REQUEST_TIMEOUT_MS = 110_000;
 const BRIDGE_HEALTH_TIMEOUT_MS = 3_000;
+const BRIDGE_RETRY_DELAY_MS = 400;
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
+
+function isTransientFetchError(err: unknown): boolean {
+  if (!(err instanceof Error)) {
+    return false;
+  }
+  if (err.name === 'AbortError' || err.name === 'TimeoutError') {
+    return false;
+  }
+  const cause = (err as { cause?: { code?: unknown; message?: unknown } }).cause;
+  const causeCode = typeof cause?.code === 'string' ? cause.code : '';
+  const causeMsg = typeof cause?.message === 'string' ? cause.message : '';
+  if (causeCode === 'ECONNREFUSED') {
+    return false;
+  }
+  const combined = `${err.message} ${causeCode} ${causeMsg}`;
+  return /ECONNRESET|EPIPE|UND_ERR_SOCKET|ECONNABORTED|socket hang up|socket closed|other side closed|terminated/i.test(
+    combined,
+  );
+}
 
 /**
  * Validates that the local Gemini Web bridge URL strictly points to loopback
@@ -96,32 +116,50 @@ export function createGeminiWebBridgeAdapter(
 
   return {
     async sendChat(req) {
-      let res: Response;
-      try {
-        res = await fetchFn(`${baseUrl}/chat`, {
+      const payload = JSON.stringify({
+        chat_id: req.chatId,
+        prompt: req.prompt,
+        system_instruction: req.systemInstruction,
+        group_memory: req.groupMemory ?? null,
+        history: req.history.map((h) => ({
+          role: h.role,
+          sender_name: h.senderName,
+          content: h.content,
+        })),
+        metadata: req.metadata ?? null,
+      });
+
+      const doFetch = (): Promise<Response> =>
+        fetchFn(`${baseUrl}/chat`, {
           method: 'POST',
           redirect: 'error',
           headers: authHeaders(),
-          body: JSON.stringify({
-            chat_id: req.chatId,
-            prompt: req.prompt,
-            system_instruction: req.systemInstruction,
-            group_memory: req.groupMemory ?? null,
-            history: req.history.map((h) => ({
-              role: h.role,
-              sender_name: h.senderName,
-              content: h.content,
-            })),
-            metadata: req.metadata ?? null,
-          }),
+          body: payload,
           signal: AbortSignal.timeout(BRIDGE_REQUEST_TIMEOUT_MS),
         });
-      } catch (err) {
-        throw new AppError(
-          'GEMINI_WEB_UNREACHABLE',
-          `Gemini Web bridge unreachable at ${baseUrl}: ${err instanceof Error ? err.message : 'unknown'}`,
-          'No pude conectar con el puente local de Gemini Web. Revisa que `.env` tenga tus cookies y reinicia el bot.',
-        );
+
+      let res: Response;
+      try {
+        res = await doFetch();
+      } catch (firstErr) {
+        if (isTransientFetchError(firstErr)) {
+          await new Promise((resolve) => setTimeout(resolve, BRIDGE_RETRY_DELAY_MS));
+          try {
+            res = await doFetch();
+          } catch (retryErr) {
+            throw new AppError(
+              'GEMINI_WEB_UNREACHABLE',
+              `Gemini Web bridge unreachable at ${baseUrl}: ${retryErr instanceof Error ? retryErr.message : 'unknown'}`,
+              'No pude conectar con el puente local de Gemini Web. Revisa que `.env` tenga tus cookies y reinicia el bot.',
+            );
+          }
+        } else {
+          throw new AppError(
+            'GEMINI_WEB_UNREACHABLE',
+            `Gemini Web bridge unreachable at ${baseUrl}: ${firstErr instanceof Error ? firstErr.message : 'unknown'}`,
+            'No pude conectar con el puente local de Gemini Web. Revisa que `.env` tenga tus cookies y reinicia el bot.',
+          );
+        }
       }
 
       if (!res.ok) {

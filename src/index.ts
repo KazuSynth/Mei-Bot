@@ -186,6 +186,7 @@ async function main(): Promise<void> {
   const automationService = new AutomationService({
     db,
     gacha: gachaService,
+    sandbox,
     logger,
   });
 
@@ -204,6 +205,7 @@ async function main(): Promise<void> {
     gacha: gachaService,
     autonomousPlayer,
     automation: automationService,
+    tempSandbox: sandbox,
     logger,
     startedAt,
     getBinariesStatus: () => binaries,

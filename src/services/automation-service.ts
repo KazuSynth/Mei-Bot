@@ -11,6 +11,8 @@ import {
   type UserReminderKind,
   type UserReminderRecord,
 } from '../db/database.ts';
+import type { TempSandbox } from '../security/temp-sandbox.ts';
+import { formatCardRollCaption, frameCardImageWithRarity } from './card-formatter.ts';
 import {
   formatDurationCompact,
   GACHA_CLAIM_COOLDOWN_MS,
@@ -34,6 +36,7 @@ export interface ReminderTransport {
 export interface AutomationServiceOptions {
   db: BotDatabase;
   gacha?: GachaService;
+  sandbox?: TempSandbox;
   logger: Logger;
   now?: () => number;
   tickIntervalMs?: number;
@@ -156,6 +159,7 @@ export function formatAdminRuleSummary(
 export class AutomationService {
   private readonly db: BotDatabase;
   private gacha?: GachaService;
+  private readonly sandbox?: TempSandbox;
   private readonly logger: Logger;
   private readonly now: () => number;
   private readonly tickIntervalMs: number;
@@ -167,6 +171,7 @@ export class AutomationService {
   constructor(options: AutomationServiceOptions) {
     this.db = options.db;
     this.gacha = options.gacha;
+    this.sandbox = options.sandbox;
     this.logger = options.logger;
     this.now = options.now ?? (() => Date.now());
     this.tickIntervalMs = options.tickIntervalMs ?? DEFAULT_TICK_INTERVAL_MS;
@@ -481,10 +486,10 @@ export class AutomationService {
       const claimReadyAt = state.lastClaimAt > 0 ? state.lastClaimAt + GACHA_CLAIM_COOLDOWN_MS : 0;
 
       const readyLabels: string[] = [];
-      if (rollReadyAt > auto.lastRunAt && now >= rollReadyAt) {
+      if (state.lastRollReset > 0 && now >= rollReadyAt && rollReadyAt > auto.lastRunAt) {
         readyLabels.push('tus tiradas (`.r`)');
       }
-      if (claimReadyAt > auto.lastRunAt && now >= claimReadyAt) {
+      if (state.lastClaimAt > 0 && now >= claimReadyAt && claimReadyAt > auto.lastRunAt) {
         readyLabels.push('tu reclamo gratis (`.c`)');
       }
       if (readyLabels.length === 0) continue;
@@ -523,23 +528,33 @@ export class AutomationService {
           if (outcome.status !== 'rolled') break;
           seen.add(outcome.card.malId);
 
-          const rarity = getRarityInfo(outcome.card.rarity);
-          const caption = [
-            `✨ *${outcome.card.name}*`,
-            ...(outcome.card.animeTitle ? [`📺 *Obra:* ${outcome.card.animeTitle}`] : []),
-            `${rarity.emoji} *Rareza:* ${rarity.label}`,
-            `❤️ *Favoritos:* ${outcome.card.favorites.toLocaleString('en-US')}`,
-            `🪙 *Valor:* ${outcome.card.value.toLocaleString('en-US')} monedas`,
-            '',
-            `Responde a esta foto con \`.c\` o \`.cpay\` para reclamarla (2 min de protección para *${auto.username}*, expira en 30 min).`,
-            `🤖🎲 Auto-tirada *${i + 1}/${GACHA_MAX_ROLLS}* de *${auto.username}*`,
-          ].join('\n');
+          const caption = formatCardRollCaption({
+            card: outcome.card,
+            rollerName: auto.username,
+            rollIndex: i + 1,
+            totalRolls: GACHA_MAX_ROLLS,
+            isAutoRoll: true,
+          });
+          const framedImage = await frameCardImageWithRarity(
+            outcome.imageBuffer,
+            outcome.card.rarity,
+            this.sandbox,
+          );
 
-          let sentId: string | null = null;
+          let effectiveMsgId: string;
           if (this.transport.sendGroupImage) {
-            sentId = await this.transport.sendGroupImage(auto.chatId, outcome.imageBuffer, caption);
+            const sentId = await this.transport.sendGroupImage(auto.chatId, framedImage, caption);
+            if (!sentId) {
+              this.logger.warn(
+                { autoId: auto.id, user: auto.ownerUserId, card: outcome.card.name },
+                'Auto-roll image send returned null; skipping phantom drop registration',
+              );
+              continue;
+            }
+            effectiveMsgId = sentId;
+          } else {
+            effectiveMsgId = `auto_${auto.id}_${now}_${i}`;
           }
-          const effectiveMsgId = sentId || `auto_${auto.id}_${now}_${i}`;
           this.gacha.registerActiveDrop({
             messageId: effectiveMsgId,
             chatId: auto.chatId,

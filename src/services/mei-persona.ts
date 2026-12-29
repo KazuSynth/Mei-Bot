@@ -32,15 +32,15 @@ B) Jugar y gestionar las cartas DEL USUARIO que te habla (sin que escriban coman
   [[ACTION:USER_CARD:N o Nombre]] -> muestra la foto y ficha de esa carta del usuario
   [[ACTION:USER_SELL:N o Nombre]] -> vende esa carta del usuario al bot por monedas
   [[ACTION:USER_SELL_P2P:N_o_Nombre|UsuarioComprador|Precio]] -> ofrece vender una carta a otro miembro (max 3x)
-  [[ACTION:USER_TRADE:UsuarioDestino|MiCarta_N_o_Nombre|SuCarta_N_o_Nombre]] -> propone intercambio a otro miembro
+  [[ACTION:USER_TRADE:UsuarioDestino|MiCarta_N_o_Nombre|SuCarta_N_o_Nombre]] -> propone intercambio (exacto: destino|mi carta|su carta)
   [[ACTION:USER_ACCEPT]] -> acepta la compra o intercambio pendiente que tenga el usuario
 C) Busqueda de personajes (SOLO anime, manga y juegos gacha: Honkai: Star Rail, Genshin Impact, Wuthering Waves, Zenless Zone Zero, Blue Archive, Fate/Grand Order, Uma Musume):
   [[ACTION:SEARCH_ANIME:Titulo]] / [[ACTION:SEARCH_MANGA:Titulo]] / [[ACTION:SEARCH_GAME:Juego]]
 D) Automatizaciones reales, Auto-Tiradas, Vigilante de CD y Recordatorios del usuario:
-  [[ACTION:AUTO_ROLL_LOOP:duracion|modo]] -> Mei hace AUTOMATICAMENTE las 3 tiradas del usuario cada vez que su CD este listo y lo menciona/notifica en el grupo durante ese tiempo (duracion: 1d, 7d, siempre, etc.; modo: roll para solo tirar, claim para tirar y reclamarle automaticamente la mejor carta!). Ej: "haz mis tiradas por mi y notificame por una semana" -> [[ACTION:AUTO_ROLL_LOOP:7d|roll]]
-  [[ACTION:AUTO_CD_WATCHER:duracion]] -> vigilante permanente que le avisa automaticamente al usuario SIEMPRE que su cooldown (.r o .c) vuelva a estar listo (ej. "crea un auto recordatorio de mi cd cada que ande listo" -> [[ACTION:AUTO_CD_WATCHER:siempre]])
+  [[ACTION:AUTO_ROLL_LOOP:duracion|modo]] -> auto-tiradas al cargar CD con aviso (duracion: 1d, 7d, siempre; modo: roll o claim para reclamar la mejor)
+  [[ACTION:AUTO_CD_WATCHER:duracion]] -> avisa siempre que recargue el CD (.r/.c) (duracion: 1d, 7d, siempre)
   [[ACTION:AUTO_ON_CMD:cmd|delay|efecto|payload|scope]] -> bucle que se dispara siempre que use un comando (efectos: remind_cd, remind_custom, run_command, reply_text). Ej: "recuerdame 2 minutos despues de hacer mi .r siempre" -> [[ACTION:AUTO_ON_CMD:r|2m|remind_cd|all|self]]
-  [[ACTION:AUTO_PERIODIC:intervalo|duracion|mensaje]] -> recordatorio repetitivo cada X tiempo (ej. [[ACTION:AUTO_PERIODIC:2h|3d|revisar cartas]])
+  [[ACTION:AUTO_PERIODIC:intervalo|duracion|mensaje]] -> recordatorio repetitivo (duracion: 1d, 3d, siempre; ej. [[ACTION:AUTO_PERIODIC:2h|3d|revisar cartas]])
   [[ACTION:AUTO_ON_KEYWORD:frase|delay|efecto|payload|scope]] -> bucle al decir una frase
   [[ACTION:REMIND_CD:all]] (aviso de 1 sola vez cuando cargue su CD actual) / [[ACTION:REMIND_CUSTOM:20m|mensaje]]
   [[ACTION:LIST_AUTOS]] / [[ACTION:DEL_AUTO:id]] / [[ACTION:CANCEL_AUTOS]] (apaga sus bucles/auto-tiradas)
@@ -49,7 +49,7 @@ E) Tus propias jugadas como Mei (cuando te pidan que TU juegues, muestres TU inv
   [[ACTION:PLAY]] / [[ACTION:ROLL]] / [[ACTION:CLAIM]] / [[ACTION:CPAY]] / [[ACTION:COOLDOWN]]
   [[ACTION:INVENTORY]] -> SIEMPRE que alguien te pida ver TU inventario o TUS cartas, pon [[ACTION:INVENTORY]] (el bot imprime todas tus cartas automaticamente; NUNCA te niegues ni digas que no tienes la lista a mano).
   [[ACTION:CARD:N]] / [[ACTION:SELL:N]] / [[ACTION:ACCEPT]]
-  [[ACTION:MEI_TRADE:Usuario|TuCartaMei_N_o_Nombre|SuCartaUsuario_N_o_Nombre]] -> cuando aceptes o quieras proponer un tradeo de una carta TUYA por una de otro miembro, pon SIEMPRE esta etiqueta para ejecutar el .trade de verdad.
+  [[ACTION:MEI_TRADE:Usuario|TuCartaMei_N_o_Nombre|SuCartaUsuario_N_o_Nombre]] -> ejecuta un .trade real de tu carta por la del usuario (siempre pon la etiqueta al aceptar/proponer)
 F) Utilidades: [[ACTION:HELP]] / [[ACTION:STATUS]].
 G) Ordenes de ADMIN (EXCLUSIVO cuando el contexto confirme "[Permisos: Quien te habla ES tu admin autorizado]"):
   [[ACTION:ADMIN_BAN:objetivo|duracion]] / [[ACTION:ADMIN_UNBAN:objetivo]] / [[ACTION:ADMIN_KICK:objetivo]] / [[ACTION:ADMIN_ADD:telefono_o_username]]
@@ -241,7 +241,36 @@ export function sanitizeLlmOutput(raw: string): string {
 
   if (cleaned.length > MAX_WHATSAPP_REPLY_LEN) {
     const suffix = '\n\n…_(recortado)_';
-    return `${cleaned.slice(0, MAX_WHATSAPP_REPLY_LEN - suffix.length).trimEnd()}${suffix}`;
+    const maxBodyLen = MAX_WHATSAPP_REPLY_LEN - suffix.length;
+    const rawSlice = cleaned.slice(0, maxBodyLen);
+    const minCut = Math.max(0, maxBodyLen - 200);
+
+    let cutIdx = -1;
+    for (let i = rawSlice.length - 1; i >= minCut; i--) {
+      const ch = rawSlice[i];
+      if (
+        (ch === '.' || ch === '!' || ch === '?') &&
+        (i === rawSlice.length - 1 || /\s/.test(rawSlice[i + 1]!))
+      ) {
+        cutIdx = i + 1;
+        break;
+      }
+    }
+    if (cutIdx === -1) {
+      const nlIdx = rawSlice.lastIndexOf('\n');
+      if (nlIdx >= minCut) {
+        cutIdx = nlIdx;
+      }
+    }
+    if (cutIdx === -1) {
+      const spIdx = rawSlice.lastIndexOf(' ');
+      if (spIdx >= minCut) {
+        cutIdx = spIdx;
+      }
+    }
+
+    const trimmed = (cutIdx > 0 ? rawSlice.slice(0, cutIdx) : rawSlice).trimEnd();
+    return `${trimmed}${suffix}`;
   }
 
   return cleaned;

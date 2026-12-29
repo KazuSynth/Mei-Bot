@@ -2,12 +2,20 @@ import type { Logger } from 'pino';
 import type { BinaryStatus } from '../config/config.ts';
 import { normalizeCanonicalUserId, type AdminRuleRecord } from '../db/database.ts';
 import type { AuthService } from '../security/auth-service.ts';
+import type { TempSandbox } from '../security/temp-sandbox.ts';
 import { extractUrlFromArgs, VideoPlatform } from '../security/url-validator.ts';
 import {
   formatAdminRuleSummary,
   formatUserAutomationSummary,
   type AutomationService,
 } from '../services/automation-service.ts';
+import {
+  formatCardInspectCaption,
+  formatCardRollCaption,
+  formatInventoryMessage,
+  formatTradeProposalMessage,
+  frameCardImageWithRarity,
+} from '../services/card-formatter.ts';
 import {
   formatDurationCompact,
   GACHA_CPAY_COST,
@@ -95,6 +103,7 @@ export interface MessageRouterOptions {
   gacha?: GachaService;
   autonomousPlayer?: MeiAutonomousPlayer;
   automation?: AutomationService;
+  tempSandbox?: TempSandbox;
   logger: Logger;
   startedAt: number;
   getBinariesStatus: () => BinaryStatus;
@@ -150,6 +159,7 @@ export class MessageRouter {
   private readonly gacha?: GachaService;
   private readonly autonomousPlayer?: MeiAutonomousPlayer;
   private readonly automation?: AutomationService;
+  private readonly tempSandbox?: TempSandbox;
   private readonly logger: Logger;
   private readonly startedAt: number;
   private readonly getBinariesStatus: () => BinaryStatus;
@@ -171,6 +181,7 @@ export class MessageRouter {
     this.gacha = options.gacha;
     this.autonomousPlayer = options.autonomousPlayer;
     this.automation = options.automation;
+    this.tempSandbox = options.tempSandbox;
     this.logger = options.logger;
     this.startedAt = options.startedAt;
     this.getBinariesStatus = options.getBinariesStatus;
@@ -1808,6 +1819,9 @@ export class MessageRouter {
               },
               'Non-fatal error executing Mei AI action',
             );
+            await msg.replyText(
+              '⚠️ No pude completar esa acción ahora mismo, intenta de nuevo o usa el comando directo.',
+            );
           }
         }
       }
@@ -2043,8 +2057,14 @@ export class MessageRouter {
         await msg.replyText(`No encontré la carta *"${action.cardTarget}"* en tu inventario.`);
         return;
       }
+      const buyerTarget = await this.resolveTradeTargetPhone(msg, action.buyer);
+      if (!buyerTarget) {
+        await msg.replyText(`No encontré al usuario *"${action.buyer}"* registrado.`);
+        return;
+      }
+      const buyerArg = buyerTarget === MEI_BOT_PLAYER_ID ? 'Mei' : buyerTarget;
       await msg.sendMessageToChat(msg.chatId, `.vender ${slot} ${action.buyer} ${action.price}`);
-      await this.dispatchCommand(msg, CommandName.Sell, `${slot} ${action.buyer} ${action.price}`);
+      await this.dispatchCommand(msg, CommandName.Sell, `${slot} ${buyerArg} ${action.price}`);
       return;
     }
     if (action.type === 'user_trade') {
@@ -2063,8 +2083,9 @@ export class MessageRouter {
         await msg.replyText(`No encontré *"${action.theirCard}"* en el inventario de *${action.partner}*.`);
         return;
       }
+      const partnerArg = partnerTarget === MEI_BOT_PLAYER_ID ? 'Mei' : partnerTarget;
       await msg.sendMessageToChat(msg.chatId, `.trade ${action.partner} ${mySlot} ${theirSlot}`);
-      await this.dispatchCommand(msg, CommandName.Trade, `${action.partner} ${mySlot} ${theirSlot}`);
+      await this.dispatchCommand(msg, CommandName.Trade, `${partnerArg} ${mySlot} ${theirSlot}`);
       return;
     }
     if (action.type === 'user_accept') {
@@ -2216,21 +2237,22 @@ export class MessageRouter {
             break;
           }
           seenInBatch.add(outcome.card.malId);
-          const rarity = getRarityInfo(outcome.card.rarity);
-          const rollFooter = this.gacha.isNoCdMode()
-            ? `🎲 Tirada *${i + 1}/${rollsToDo}* de *Mei* · ⚡ *Sin CD (test)*`
-            : `🎲 Tirada *${i + 1}/${rollsToDo}* de *Mei* (${outcome.rollsLeft}/${GACHA_MAX_ROLLS} restantes · recarga en ${formatDurationCompact(outcome.nextResetInMs)})`;
-          const caption = [
-            `✨ *${outcome.card.name}*`,
-            ...(outcome.card.animeTitle ? [`📺 *Obra:* ${outcome.card.animeTitle}`] : []),
-            `${rarity.emoji} *Rareza:* ${rarity.label}`,
-            `❤️ *Favoritos:* ${outcome.card.favorites.toLocaleString('en-US')}`,
-            `🪙 *Valor:* ${outcome.card.value.toLocaleString('en-US')} monedas`,
-            '',
-            'Responde a esta foto con `.c` para reclamarla (2 min de protección para *Mei*, expira en 30 min).',
-            rollFooter,
-          ].join('\n');
-          const sentMsgId = await msg.replyImage(outcome.imageBuffer, caption);
+          const caption = formatCardRollCaption({
+            card: outcome.card,
+            rollerName: 'Mei',
+            rollIndex: i + 1,
+            totalRolls: rollsToDo,
+            rollsLeft: outcome.rollsLeft,
+            nextResetInMs: outcome.nextResetInMs,
+            noCdMode: this.gacha.isNoCdMode(),
+            isMei: true,
+          });
+          const framedImage = await frameCardImageWithRarity(
+            outcome.imageBuffer,
+            outcome.card.rarity,
+            this.tempSandbox,
+          );
+          const sentMsgId = await msg.replyImage(framedImage, caption);
           if (typeof sentMsgId === 'string' && sentMsgId.length > 0) {
             this.gacha.registerActiveDrop({
               messageId: sentMsgId,
@@ -2302,12 +2324,13 @@ export class MessageRouter {
         const inv = this.gacha.getInventory(msg.chatId, MEI_BOT_PLAYER_ID);
         if (inv.items.length === 0) {
           await msg.replyText(
-            [
-              '🎒 *Colección de Mei (este grupo)*',
-              `🃏 *Cartas:* 0 · 🪙 *Monedas:* ${inv.coins.toLocaleString('en-US')}`,
-              '',
-              'Todavía no tengo cartas en este grupo.',
-            ].join('\n'),
+            formatInventoryMessage({
+              ownerName: 'Mei',
+              totalCards: 0,
+              coins: inv.coins,
+              items: [],
+              isMei: true,
+            }),
           );
           return;
         }
@@ -2315,21 +2338,17 @@ export class MessageRouter {
         const CHUNK_SIZE = 50;
         const totalChunks = Math.ceil(inv.items.length / CHUNK_SIZE);
         for (let page = 0; page < totalChunks; page += 1) {
-          const slice = inv.items.slice(page * CHUNK_SIZE, (page + 1) * CHUNK_SIZE);
-          const header =
-            page === 0
-              ? [
-                  `🎒 *Colección de Mei (este grupo)*${totalChunks > 1 ? ` — Parte 1/${totalChunks}` : ''}`,
-                  `🃏 *Cartas:* ${inv.totalCards} · 🪙 *Monedas:* ${inv.coins.toLocaleString('en-US')}`,
-                  '',
-                ]
-              : [`🎒 *Colección de Mei — Parte ${page + 1}/${totalChunks}*`, ''];
-
-          const body = slice.map(({ slot, card }) => {
-            const r = getRarityInfo(card.rarity);
-            return `*${slot}.* ${r.emoji} *${card.name}* — ${card.value.toLocaleString('en-US')} 🪙`;
-          });
-          await msg.replyText([...header, ...body].join('\n'));
+          await msg.replyText(
+            formatInventoryMessage({
+              ownerName: 'Mei',
+              totalCards: inv.totalCards,
+              coins: inv.coins,
+              items: inv.items,
+              page: page + 1,
+              pageSize: CHUNK_SIZE,
+              isMei: true,
+            }),
+          );
         }
         return;
       }
@@ -2340,16 +2359,17 @@ export class MessageRouter {
         if (!found) {
           return;
         }
-        const rarity = getRarityInfo(found.card.rarity);
-        const caption = [
-          `🃏 *Carta #${found.slot} — ${found.card.name}*`,
-          ...(found.card.animeTitle ? [`📺 *Obra:* ${found.card.animeTitle}`] : []),
-          `${rarity.emoji} *Rareza:* ${rarity.label}`,
-          `❤️ *Favoritos:* ${found.card.favorites.toLocaleString('en-US')}`,
-          `🪙 *Valor:* ${found.card.value.toLocaleString('en-US')} monedas`,
-          '👤 *Colección de:* Mei',
-        ].join('\n');
-        await msg.replyImage(found.imageBuffer, caption);
+        const caption = formatCardInspectCaption({
+          card: found.card,
+          slot: found.slot,
+          ownerName: 'Mei',
+        });
+        const framedImage = await frameCardImageWithRarity(
+          found.imageBuffer,
+          found.card.rarity,
+          this.tempSandbox,
+        );
+        await msg.replyImage(framedImage, caption);
         return;
       }
 
@@ -2371,7 +2391,19 @@ export class MessageRouter {
           await msg.replyText(`No encontré *"${action.meiCard}"* en mi inventario de este grupo.`);
           return;
         }
-        const partnerPhone = await this.resolveTradeTargetPhone(msg, action.partner);
+        const rawPartner = action.partner.replace(/^@/, '').trim().toLowerCase();
+        const speakerNameLower =
+          this.gemini.getRegisteredUsername(msg.senderId, msg.senderAltId)?.toLowerCase() ?? '';
+        const pushNameLower = msg.senderPushName?.trim().toLowerCase() ?? '';
+        const isSpeakerRef =
+          !rawPartner ||
+          ['yo', 'me', 'mi', 'conmigo'].includes(rawPartner) ||
+          (speakerNameLower !== '' && rawPartner === speakerNameLower) ||
+          (pushNameLower !== '' && rawPartner === pushNameLower);
+
+        const partnerPhone = isSpeakerRef
+          ? normalizeCanonicalUserId(msg.senderId, msg.senderAltId)
+          : await this.resolveTradeTargetPhone(msg, action.partner);
         if (!partnerPhone || partnerPhone === MEI_BOT_PLAYER_ID) {
           await msg.replyText(`No encontré al usuario *"${action.partner}"* registrado para tradear.`);
           return;
@@ -2391,16 +2423,16 @@ export class MessageRouter {
           targetSlot: theirSlot,
         });
         if (res.status === 'proposed') {
-          const rA = getRarityInfo(res.trade.proposerCard.rarity);
-          const rB = getRarityInfo(res.trade.targetCard.rarity);
           await msg.replyText(
-            [
-              `🤝 *Propuesta de intercambio de Mei para ${partnerName}:*`,
-              `• *Mei* entrega: ${rA.emoji} *${res.trade.proposerCard.name}* (#${meiSlot})`,
-              `• *${partnerName}* entrega: ${rB.emoji} *${res.trade.targetCard.name}* (#${theirSlot})`,
-              '',
-              `Tienes *60 segundos* para confirmar con \`.aceptar\` (o diciéndome *"acepto"*).`,
-            ].join('\n'),
+            formatTradeProposalMessage({
+              proposerName: 'Mei',
+              targetName: partnerName,
+              proposerCard: res.trade.proposerCard,
+              targetCard: res.trade.targetCard,
+              proposerSlot: meiSlot,
+              targetSlot: theirSlot,
+              isMeiProposal: true,
+            }),
           );
         } else {
           await msg.replyText('⚠️ No pude armar ese intercambio (revisa los números de carta).');
@@ -2516,24 +2548,22 @@ export class MessageRouter {
           }
 
           seenInBatch.add(outcome.card.malId);
-          const rarity = getRarityInfo(outcome.card.rarity);
-          const favsFormatted = outcome.card.favorites.toLocaleString('en-US');
-          const valueFormatted = outcome.card.value.toLocaleString('en-US');
+          const caption = formatCardRollCaption({
+            card: outcome.card,
+            rollerName: username,
+            rollIndex: i + 1,
+            totalRolls: rollsToDo,
+            rollsLeft: outcome.rollsLeft,
+            nextResetInMs: outcome.nextResetInMs,
+            noCdMode: this.gacha.isNoCdMode(),
+          });
+          const framedImage = await frameCardImageWithRarity(
+            outcome.imageBuffer,
+            outcome.card.rarity,
+            this.tempSandbox,
+          );
 
-          const lines = [
-            `✨ *${outcome.card.name}*`,
-            ...(outcome.card.animeTitle ? [`📺 *Obra:* ${outcome.card.animeTitle}`] : []),
-            `${rarity.emoji} *Rareza:* ${rarity.label}`,
-            `❤️ *Favoritos:* ${favsFormatted}`,
-            `🪙 *Valor:* ${valueFormatted} monedas`,
-            '',
-            `Responde a esta foto con \`.c\` o \`.cpay\` para reclamarla (2 min de protección para *${username}*, expira en 30 min).`,
-            this.gacha.isNoCdMode()
-              ? `🎲 Tirada *${i + 1}/${rollsToDo}* · ⚡ *Modo Admin Sin CD*`
-              : `🎲 Tirada *${i + 1}/${rollsToDo}* · Restantes: *${outcome.rollsLeft}/${GACHA_MAX_ROLLS}* · Recarga en ${formatDurationCompact(outcome.nextResetInMs)}`,
-          ];
-
-          const sentMsgId = await msg.replyImage(outcome.imageBuffer, lines.join('\n'));
+          const sentMsgId = await msg.replyImage(framedImage, caption);
           if (typeof sentMsgId === 'string' && sentMsgId.length > 0) {
             this.gacha.registerActiveDrop({
               messageId: sentMsgId,
@@ -2877,53 +2907,16 @@ export class MessageRouter {
     const username = this.gemini.getRegisteredUsername(msg.senderId, msg.senderAltId) ?? 'Usuario';
     const inv = this.gacha.getInventory(msg.chatId, canonicalUserId, rarityFilter ?? undefined);
 
-    const PAGE_SIZE = 50;
-    const totalPages = Math.max(1, Math.ceil(inv.items.length / PAGE_SIZE));
-    const safePage = Math.min(page, totalPages);
-
-    const header = [
-      `🎒 *Colección de ${username} (este grupo)*${totalPages > 1 ? ` — Pág. ${safePage}/${totalPages}` : ''}`,
-      `🃏 *Cartas:* ${inv.totalCards} · 🪙 *Monedas:* ${inv.coins.toLocaleString('en-US')}`,
-    ];
-    if (rarityFilter) {
-      const info = getRarityInfo(rarityFilter);
-      header.push(`🔎 *Filtro:* ${info.emoji} ${info.label} (${inv.items.length})`);
-    }
-
-    if (inv.items.length === 0) {
-      header.push(
-        '',
-        rarityFilter
-          ? 'No tienes cartas de esa rareza en este grupo todavía.'
-          : 'Todavía no tienes cartas en este grupo. Usa `.r` para tirar y `.c` respondiendo a la carta para reclamarla.',
-      );
-      await msg.replyText(header.join('\n'));
-      return;
-    }
-
-    const startIdx = (safePage - 1) * PAGE_SIZE;
-    const shown = inv.items.slice(startIdx, startIdx + PAGE_SIZE);
-    const cardLines = shown.map(({ slot, card }) => {
-      const rarity = getRarityInfo(card.rarity);
-      return `*${slot}.* ${rarity.emoji} *${card.name}* — ${card.value.toLocaleString('en-US')} 🪙 (${card.favorites.toLocaleString('en-US')} ❤️)`;
-    });
-
-    if (totalPages > 1) {
-      const nextHint =
-        safePage < totalPages
-          ? `Usa \`.inv ${rarityFilter ? `${rarityFilter} ` : ''}${safePage + 1}\` para ver la página ${safePage + 1}/${totalPages}.`
-          : `Página final (${safePage}/${totalPages}). Usa \`.inv 1\` para volver al inicio.`;
-      cardLines.push('', `📄 _${nextHint}_`);
-    }
-
     await msg.replyText(
-      [
-        ...header,
-        '',
-        ...cardLines,
-        '',
-        'Usa `.card <nº>` para ver la foto o `.vender <nº>` para venderla.',
-      ].join('\n'),
+      formatInventoryMessage({
+        ownerName: username,
+        totalCards: inv.totalCards,
+        coins: inv.coins,
+        items: inv.items,
+        rarityFilter,
+        page,
+        pageSize: 50,
+      }),
     );
   }
 
@@ -2959,17 +2952,18 @@ export class MessageRouter {
         return;
       }
 
-      const rarity = getRarityInfo(found.card.rarity);
-      const caption = [
-        `🃏 *Carta #${found.slot} — ${found.card.name}*`,
-        ...(found.card.animeTitle ? [`📺 *Obra:* ${found.card.animeTitle}`] : []),
-        `${rarity.emoji} *Rareza:* ${rarity.label}`,
-        `❤️ *Favoritos:* ${found.card.favorites.toLocaleString('en-US')}`,
-        `🪙 *Valor:* ${found.card.value.toLocaleString('en-US')} monedas`,
-        `👤 *Colección de:* ${username}`,
-      ].join('\n');
+      const caption = formatCardInspectCaption({
+        card: found.card,
+        slot: found.slot,
+        ownerName: username,
+      });
+      const framedImage = await frameCardImageWithRarity(
+        found.imageBuffer,
+        found.card.rarity,
+        this.tempSandbox,
+      );
 
-      await msg.replyImage(found.imageBuffer, caption);
+      await msg.replyImage(framedImage, caption);
     } finally {
       await msg.sendTyping(false);
     }
@@ -3245,13 +3239,14 @@ export class MessageRouter {
     const mentionJid = this.pickNonBotMentionJid(msg);
 
     await msg.replyText(
-      [
-        '🤝 *Propuesta de intercambio*',
-        `• *${proposerName}* ofrece: ${rA.emoji} *${outcome.trade.proposerCard.name}* (#${proposerSlot})`,
-        `• *${targetName}* entrega: ${rB.emoji} *${outcome.trade.targetCard.name}* (#${targetSlot})`,
-        '',
-        `*${targetName}*, manda \`.aceptar\` en los próximos *60 segundos* para confirmar.`,
-      ].join('\n'),
+      formatTradeProposalMessage({
+        proposerName,
+        targetName,
+        proposerCard: outcome.trade.proposerCard,
+        targetCard: outcome.trade.targetCard,
+        proposerSlot,
+        targetSlot,
+      }),
       mentionJid ? [mentionJid] : undefined,
     );
 
@@ -3360,19 +3355,7 @@ export class MessageRouter {
     const cleanToken = targetToken.replace(/^@/, '').trim();
     const mentionedJid = this.pickNonBotMentionJid(msg);
 
-    // Allow trading or selling directly with Mei using `@Mei` or mentioning the bot JID
-    if (
-      !mentionedJid &&
-      (cleanToken.toLowerCase() === 'mei' ||
-        msg.isMentionedBot ||
-        msg.mentionedJids.some((j) => {
-          const u = (j.split(':')[0] ?? j).split('@')[0] ?? j;
-          return msg.botMentionTokens.includes(u);
-        }))
-    ) {
-      return MEI_BOT_PLAYER_ID;
-    }
-
+    // 1) Non-bot mention always wins
     if (mentionedJid) {
       if (msg.isGroup && msg.resolveGroupParticipantPhone) {
         const resolved = await msg.resolveGroupParticipantPhone(msg.chatId, mentionedJid);
@@ -3383,18 +3366,38 @@ export class MessageRouter {
       return normalizeCanonicalUserId(mentionedJid);
     }
 
-    if (!cleanToken) {
+    // 2) Explicit reference to Mei by name or bot mention token
+    const tokenDigits = cleanToken.replace(/[^\d]/g, '');
+    if (
+      cleanToken.toLowerCase() === 'mei' ||
+      (tokenDigits.length > 0 && msg.botMentionTokens.includes(tokenDigits))
+    ) {
+      return MEI_BOT_PLAYER_ID;
+    }
+
+    // 3) Explicit non-empty token: resolve registered username first, then phone digits
+    if (cleanToken) {
+      const byUsername = this.gemini.findUserByUsername(cleanToken);
+      if (byUsername) {
+        return byUsername.userId;
+      }
+
+      if (tokenDigits.length >= 7 && tokenDigits.length <= 15) {
+        return tokenDigits;
+      }
+
       return null;
     }
 
-    const byUsername = this.gemini.findUserByUsername(cleanToken);
-    if (byUsername) {
-      return byUsername.userId;
-    }
-
-    const digits = cleanToken.replace(/[^\d]/g, '');
-    if (digits.length >= 7 && digits.length <= 15) {
-      return digits;
+    // 4) Only if token is empty AND the bot was mentioned, target Mei
+    if (
+      msg.isMentionedBot ||
+      msg.mentionedJids.some((j) => {
+        const u = (j.split(':')[0] ?? j).split('@')[0] ?? j;
+        return msg.botMentionTokens.includes(u);
+      })
+    ) {
+      return MEI_BOT_PLAYER_ID;
     }
 
     return null;
@@ -3851,7 +3854,7 @@ export class MessageRouter {
       if (!scheduled.ok) {
         await msg.replyText(
           scheduled.reason === 'too_many'
-            ? '⚠️ Ya tienes 5 recordatorios activos. Cancela alguno con `.recordatorios borrar <id>`.'
+            ? '⚠️ Ya tienes 8 recordatorios activos. Cancela alguno con `.recordatorios borrar <id>`.'
             : '⚠️ No pude programar ese aviso.',
         );
         return;
@@ -3896,8 +3899,8 @@ export class MessageRouter {
     if (!scheduled.ok) {
       await msg.replyText(
         scheduled.reason === 'too_many'
-          ? '⚠️ Ya tienes 5 recordatorios pendientes. Borra alguno con `.recordatorios borrar <id>`.'
-          : '⚠️ El tiempo debe estar entre *15 segundos* y *7 días*.',
+          ? '⚠️ Ya tienes 8 recordatorios pendientes. Borra alguno con `.recordatorios borrar <id>`.'
+          : '⚠️ El tiempo debe estar entre *15 segundos* y *30 días*.',
       );
       return;
     }
@@ -4003,9 +4006,12 @@ export class MessageRouter {
           : ['  _(ninguno activo todavía)_']),
         '',
         '📌 *Ejemplos (o pídemelo hablando normal):*',
+        '• `.auto tiradas [duración] [reclamar]` _(ej. `.auto tiradas 7d reclamar`)_',
+        '• `.auto cd [duración]` _(te avisa cada vez que vuelva tu `.r` o `.c`)_',
+        '• `.auto cada <intervalo> [duración] <mensaje>` _(ej. `.auto cada 2h tomar agua`)_',
         '• `.auto cmd r 2m remind_cd all` _(2 min tras cada `.r` te recuerda el CD)_',
         '• `.auto cmd c 0 run_command inv` _(tras cada `.c` te muestra tu `.inv`)_',
-        '• `.auto cmd c 15m remind_custom ya puedes reclamar`',
+        '• `.auto parar` _(cancela todas tus automatizaciones en este chat)_',
         '• `.auto borrar <id>`',
       ];
       await msg.replyText(lines.join('\n'));
@@ -4014,6 +4020,61 @@ export class MessageRouter {
 
     const tokens = trimmed.split(/\s+/);
     const sub = (tokens[0] ?? '').toLowerCase();
+
+    if (['parar', 'stop', 'cancelar'].includes(sub)) {
+      const count = this.automation.clearUserAutomations(canonicalUserId, msg.chatId);
+      await msg.replyText(
+        count > 0
+          ? `🛑 Desactivé tus *${count}* automatización(es) / auto-tiradas en este chat.`
+          : 'No tenías ninguna automatización o auto-tirada activa aquí.',
+      );
+      return;
+    }
+
+    if (['tiradas', 'roll', 'rolls', 'auto_roll'].includes(sub)) {
+      const rest = tokens.slice(1);
+      const claimBest = rest.some((t) =>
+        ['reclamar', 'claim', 'si', 'sí', 'true'].includes(t.toLowerCase()),
+      );
+      const durationToken =
+        rest.find((t) => !['reclamar', 'claim', 'si', 'sí', 'true'].includes(t.toLowerCase())) ??
+        '7d';
+      await this.handleStartAutoRollLoop(msg, durationToken, claimBest);
+      return;
+    }
+
+    if (['cd', 'cooldown'].includes(sub)) {
+      const durationToken = tokens[1] ?? 'siempre';
+      await this.handleStartAutoCdWatcher(msg, durationToken);
+      return;
+    }
+
+    if (['cada', 'periodico', 'periodic'].includes(sub)) {
+      const intervalToken = tokens[1] ?? '';
+      if (!intervalToken || tokens.length < 3) {
+        await msg.replyText(
+          'Formato: `.auto cada <intervalo> [duración] <mensaje>`\nEjemplo: `.auto cada 2h tomar agua` o `.auto cada 30m 1d revisar cartas`.',
+        );
+        return;
+      }
+      const secondToken = tokens[2] ?? '';
+      const secondLower = secondToken.toLowerCase();
+      const isForeverToken = ['siempre', 'forever', 'infinito', 'permanente'].includes(secondLower);
+      const isDurationToken = isForeverToken || parseFlexibleDurationMs(secondToken) !== null;
+      const hasMessageAfterDuration = tokens.length >= 4;
+      const durationToken = isDurationToken && hasMessageAfterDuration ? secondToken : 'siempre';
+      const message = (isDurationToken && hasMessageAfterDuration ? tokens.slice(3) : tokens.slice(2))
+        .join(' ')
+        .trim();
+      if (!message) {
+        await msg.replyText(
+          'Indica el mensaje del recordatorio repetitivo. Ej: `.auto cada 2h tomar agua`.',
+        );
+        return;
+      }
+      await this.handleStartAutoPeriodic(msg, intervalToken, durationToken, message);
+      return;
+    }
 
     if (['borrar', 'del', 'delete', 'quitar', 'rm'].includes(sub)) {
       const id = Number.parseInt(tokens[1] ?? '', 10);
@@ -4075,7 +4136,7 @@ export class MessageRouter {
       if (!created.ok) {
         await msg.replyText(
           created.reason === 'limit_reached'
-            ? '⚠️ Ya tienes 6 bucles activos. Borra alguno con `.auto borrar <id>`.'
+            ? '⚠️ Ya tienes 8 bucles activos. Borra alguno con `.auto borrar <id>`.'
             : '⚠️ No pude guardar ese bucle; revisa los parámetros (para `run_command` usa `cd`, `inv`, `status` o `help`).',
         );
         return;

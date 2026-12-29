@@ -1,41 +1,40 @@
 <p align="center">
-  <img src="./assets/readme/hero.svg" width="100%" alt="Mei-Bot — Bot local y aislado de WhatsApp para Arch Linux y Termux con rol de Mei (Teselia), IA persistente por Gemini Web con memoria de grupo, stickers con audio nativo, descargas y cartas anime por AniList">
+  <img src="./assets/readme/hero.svg" width="100%" alt="Mei-Bot — Bot local y aislado de WhatsApp para Arch Linux y Termux con IA por Gemini Web (Flash y Pro), memoria de grupo, acciones autónomas, stickers con audio nativo, descargas anti-SSRF y cartas anime por AniList">
 </p>
 
 <p align="center">
-  <strong>Bot local de WhatsApp para cuenta secundaria</strong> · Corre en <strong>Arch Linux</strong> (<code>bubblewrap</code>) y <strong>Android / Termux F-Droid</strong> sin tocar tus archivos personales, sin compilar C++/Rust y sin servidores externos.
+  <strong>Bot local y aislado de WhatsApp para Arch Linux y Termux:</strong> IA conversacional por Gemini Web con memoria de grupo, stickers con audio, descargas anti-SSRF y cartas anime por AniList — sin dependencias C++/Rust.
+</p>
+
+<p align="center">
+  <code>v1.0.0 · Mantenimiento activo</code> ·
+  <code>Node.js &gt;= 22.12</code> ·
+  <code>74 tests verificados</code> ·
+  <code>Uso personal (sin licencia abierta)</code>
 </p>
 
 <p align="center">
   <a href="#inicio-rápido">Inicio rápido</a> ·
+  <a href="#arquitectura-y-aislamiento">Arquitectura</a> ·
   <a href="#comandos">Comandos</a> ·
-  <a href="#cartas-anime-anilist">Cartas anime</a> ·
-  <a href="#ia-persistente-y-memoria-de-grupo">IA y memoria</a> ·
+  <a href="#ia-memoria-y-acciones-autónomas">IA y memoria</a> ·
   <a href="./SECURITY.md">Seguridad</a>
 </p>
 
 ---
 
-## ¿Qué resuelve Mei-Bot?
+## Por qué Mei-Bot
 
-La mayoría de bots de WhatsApp en Node.js piden permisos amplios sobre el disco, dependen de binarios pesados (`sharp`, Chromium, `better-sqlite3` que fallan en Termux ARM64) o queman cuotas de APIs de pago.
+Muchos bots de WhatsApp en Node.js exigen permisos amplios sobre tu disco, arrastran binarios nativos (`sharp`, `better-sqlite3`, Chromium) que se rompen en Termux ARM64 o dependen de APIs de pago por token.
 
-**Mei-Bot** corre en tu propio teléfono o laptop usando **Node.js 22+ (`node:sqlite` + `--permission`)** y **Python 3 estándar (0 dependencias `pip`)**:
+**Mei-Bot** prioriza portabilidad y aislamiento real en tu propio equipo o teléfono:
 
-- **Aislamiento real en 3 capas:** `bubblewrap` en Arch Linux (sin montar `$HOME`), Termux sin `termux-setup-storage` en Android, `node --permission` confinado a `runtime/` y `TempSandbox` efímero para `ffmpeg`/`yt-dlp`.
-- **IA con voz natural y memoria por grupo:** habla como **Mei** (*Pokémon Negro 2 / Blanco 2*, Teselia) a través de un puente loopback local (`127.0.0.1:8085`) hacia Gemini Web en modo Flash con Keep-Alive (~15 MB de RAM), aprendiendo en SQLite los modismos y datos de cada grupo con filtro anti *prompt-injection*.
-- **Stickers nativos con audio y descargas sin fugas:** WebP 1:1 recortado al centro (`ffmpeg`), stickers con sonido de hasta 30 s y descargas de TikTok, X/Twitter, YouTube e Instagram protegidas contra SSRF.
-- **Minijuego de cartas coleccionables por grupo:** catálogo actualizado en tiempo real con **AniList GraphQL** (sin API key), imágenes descargadas solo en RAM (`Buffer`), cartas únicas por grupo, economía P2P e intercambios atómicos en SQLite.
+- **Cero binarios C++/Rust y cero paquetes `pip`:** usa `node:sqlite` integrado de Node.js 22+, 6 dependencias ESM de producción y un puente Python 3 escrito 100% con librería estándar.
+- **Aislamiento en 3 capas:** `bubblewrap` en Arch Linux (sin montar `$HOME`), Termux sin `termux-setup-storage` en Android, `node --permission` confinado a `runtime/` y `TempSandbox` efímero para `ffmpeg`/`yt-dlp`.
+- **IA con rol de Mei (*Teselia*), memoria y acciones:** conversa vía Gemini Web (Flash y Pro) por loopback (`127.0.0.1:8085`), recuerda modismos y datos del grupo en SQLite con filtro anti *prompt-injection* y puede ejecutar comandos del bot desde lenguaje natural.
+- **Medios y gacha sin fugas a disco:** stickers WebP 1:1 con audio nativo, descargas de TikTok/X/YouTube/Instagram con validación anti-SSRF y cartas anime en tiempo real desde **AniList GraphQL** (imágenes en RAM + marco visual `ffmpeg` por rareza).
 
-> **Qué NO es Mei-Bot:** no está pensado como servicio multi-usuario en la nube ni para cuentas principales de WhatsApp. Úsalo siempre en una **cuenta secundaria** dedicada.
-
----
-
-## Arquitectura
-
-<p align="center">
-  <img src="./assets/readme/architecture.svg" width="100%" alt="Diagrama de arquitectura de Mei-Bot mostrando el flujo desde WhatsApp hacia el núcleo aislado con bubblewrap o Termux, node --permission, node:sqlite y TempSandbox, conectado al puente loopback de Gemini Web, AniList GraphQL y FFmpeg/yt-dlp">
-</p>
+> **Qué NO es Mei-Bot:** no es un servicio multi-usuario en la nube ni está pensado para tu cuenta principal de WhatsApp. Úsalo siempre en una **cuenta secundaria** dedicada.
 
 ---
 
@@ -50,25 +49,23 @@ La mayoría de bots de WhatsApp en Node.js piden permisos amplios sobre el disco
 
 ### 2. Clonar e instalar
 
-En **Arch Linux**:
-
 ```bash
+# Arch Linux
 git clone https://github.com/KazuSynth/Mei-Bot.git
 cd Mei-Bot
 npm ci --ignore-scripts
 ```
 
-En **Termux (F-Droid)**:
-
 ```bash
+# Termux (F-Droid)
 git clone https://github.com/KazuSynth/Mei-Bot.git
 cd Mei-Bot
 bash scripts/setup-termux.sh
 ```
 
-### 3. Configurar la IA (`.env`)
+### 3. Configurar Gemini Web (`.env`)
 
-Crea tu `.env` en la raíz del proyecto (ignorado por Git) con las cookies de tu cuenta secundaria en `gemini.google.com` *(asegúrate de conservar el punto final `.` en `__Secure-1PSID`)*:
+Crea `.env` en la raíz (ignorado por Git; plantilla en [`.env.example`](./.env.example)) con las cookies de tu cuenta secundaria en `gemini.google.com`, conservando el punto final `.` de `__Secure-1PSID`:
 
 ```bash
 cat <<'EOF' > .env
@@ -79,117 +76,158 @@ EOF
 chmod 600 .env
 ```
 
-### 4. Arrancar aislado
+### 4. Arrancar en modo aislado
 
 ```bash
-# En Arch Linux (bubblewrap + node --permission + puente Python automático)
+# Arch Linux (bubblewrap + node --permission + puente Python automático)
 ./scripts/start-arch-sandbox.sh
 
-# En Termux (termux-wake-lock + node --permission + puente Python automático)
+# Termux (termux-wake-lock + node --permission + puente Python automático)
 bash scripts/start-termux.sh
 ```
 
-En el **primer arranque** solo te pedirá una vez (sin contraseña de inicio en arranques posteriores):
-1. Tu **número de WhatsApp administrador** (sin `+`) para usar `.admin`.
+En el **primer arranque** el asistente te pedirá una única vez:
+1. Tu **número de WhatsApp administrador** (sin `+`) para `.admin`.
 2. Una clave opcional de `.start` para chats privados *(por defecto usa códigos OTP de 1 uso en terminal)*.
 3. El número secundario si prefieres vincular con **Pairing Code** de 8 dígitos *(déjalo vacío para escanear QR)*.
 
-Una vez conectado, envía `.start` en el chat o grupo que quieras autorizar y confirma el código OTP que aparece en tu terminal.
+Al conectar, envía `.start` en el chat o grupo que quieras autorizar y confirma el código OTP que aparece en tu terminal.
+
+---
+
+## Arquitectura y aislamiento
+
+<p align="center">
+  <img src="./assets/readme/architecture.svg" width="100%" alt="Diagrama de arquitectura local de Mei-Bot mostrando el flujo desde WhatsApp hacia el núcleo aislado con bubblewrap o Termux, node --permission, node:sqlite y TempSandbox, conectado a Gemini Web Bridge, AniList GraphQL y FFmpeg/yt-dlp">
+</p>
+
+- **Contención de archivos:** el proceso Node corre con `--permission` (escritura restringida a `runtime/`); en Arch Linux `bubblewrap` oculta `$HOME` y en Android no se otorga permiso de almacenamiento a Termux.
+- **Subprocesos endurecidos:** `ffmpeg`, `ffprobe` y `yt-dlp` corren siempre con `execFile(..., { shell: false })`, timeouts estrictos y borrado garantizado vía `TempSandbox`.
+- **Anti-SSRF y bóveda local:** todas las URLs externas pasan por validación DNS/allowlist en [`src/security/url-validator.ts`](./src/security/url-validator.ts); los secretos locales viven en `runtime/vault.enc.json` (`0600`, AES-256-GCM + `scrypt`).
+
+Detalle completo del modelo de amenazas (STRIDE + OWASP LLM Top 10) en [`SECURITY.md`](./SECURITY.md).
+
+---
+
+## Cómo se usa en un grupo
+
+Cada participante se registra una sola vez con su username único antes de usar comandos o hablar con Mei:
+
+```text
+Usuario:  .user kazu
+Mei:      Listo, kazu registrado.
+
+Usuario:  @Mei tírame un .r y recuérdame en 15m cuando recargue
+Mei:      (agenda el recordatorio, consulta AniList en RAM, enmarca las 3 cartas por rareza y las envía al grupo)
+
+Usuario:  .c          (respondiendo a la carta que quieres reclamar)
+Usuario:  .daily      (reclama tu misión diaria de 500 a 10,000 monedas)
+```
 
 ---
 
 ## Comandos
 
-> Todos los usuarios deben registrarse una sola vez con **`.user <username>`** (una palabra, sin espacios) ligado a su número de WhatsApp antes de usar comandos o hablar con la IA.
-
-### Stickers, descargas e IA
+### IA, stickers y descargas
 
 | Comando | Qué hace |
 | --- | --- |
-| `.user <username>` | Registra o actualiza tu username único (sin espacios) vinculado a tu número. |
+| `.user <username>` | Registra o actualiza tu username único (una palabra, sin espacios) vinculado a tu número. |
+| `@Mei` o responder a Mei *(grupos)* | Charla con memoria del grupo y capacidad de ejecutar acciones del bot (cartas, recordatorios, descargas, stickers). |
+| `.chat` · `.newchat` · `.endchat` *(privado)* | Inicia, reinicia desde cero o pausa la conversación continua en chat privado. |
 | `.s` | Convierte imagen, GIF o video (máx. 30 s) en sticker WebP **1:1 recortado al centro** (`Mei ✨ • Teselia`). |
-| `.sa` | Crea un **sticker nativo con audio** (máx. 30 s) desde un video con sonido o combinando imagen/sticker + nota de voz en 1 o 2 pasos. |
-| `.tk <url>` · `.x <url>` · `.yt <url>` · `.ig <url>` | Descarga videos públicos de TikTok, X/Twitter, YouTube y Reels de Instagram (anti-SSRF, máx. 35 MB, sin playlists ni directos). |
-| `@Mei` o responder a Mei *(grupos)* | Charla persistente con memoria del grupo: distingue a cada usuario por su username registrado. |
-| `.chat` · `.newchat` · `.endchat` *(privado)* | Inicia, reinicia desde cero o pausa la charla continua en chat privado. |
-| `.help` · `.status` · `.start` · `.stop` | Menú de Mei (con foto de perfil), estado del bot y autorización/desconexión del chat. |
+| `.sa` | Crea un **sticker nativo con audio** (máx. 30 s) desde un video o combinando imagen/sticker + nota de voz. |
+| `.tk <url>` · `.x <url>` · `.yt <url>` · `.ig <url>` | Descarga videos públicos de TikTok, X/Twitter, YouTube e Instagram (anti-SSRF, máx. 35 MB, sin playlists ni directos). |
+| `.help` · `.status` · `.start` · `.stop` | Menú de ayuda, estado del bot y autorización o desconexión del chat. |
+
+### Automatización y recordatorios
+
+| Comando | Qué hace |
+| --- | --- |
+| `.recordar <tiempo> <mensaje>` | Programa un aviso puntual en el chat (hasta **30 días**, máx. **8** activos por usuario). |
+| `.recordatorios` | Lista o cancela tus recordatorios pendientes. |
+| `.auto tiradas` · `.auto cd` · `.auto cada <tiempo> <texto>` · `.auto parar` | Configura avisos de recarga de cartas, auto-tiradas o bucles periódicos (máx. **8** activos por usuario). |
+| `.reglas` *(admin)* | Gestiona reglas automáticas de moderación en el grupo (hasta **50** reglas activas por grupo). |
 
 ### Cartas anime (AniList)
 
-El minijuego funciona **exclusivamente dentro de grupos autorizados**: cada grupo tiene su propia colección, monedas y enfriamientos, y **las cartas no se repiten dentro del mismo grupo**.
+Disponible **exclusivamente en grupos autorizados**: cada grupo tiene colección, monedas y cooldowns independientes, las cartas **no se repiten dentro del grupo** y se entregan con **marco visual por rareza** (`ffmpeg`) y estrellas (`★☆☆☆☆`–`★★★★★`).
 
 | Comando | Regla / comportamiento |
 | --- | --- |
-| `.r` | Lanza tus **3 cartas únicas** del grupo de una sola vez con probabilidad ponderada (**recarga cada 15 min**). Expiran en **30 min**. |
-| `.c` *(respondiendo a la carta)* | Reclama gratis (**1 cada 15 min**; los primeros **2 min** son exclusivos de quien tiró `.r`). |
-| `.cpay` *(respondiendo a la carta)* | Reclama **sin cooldown** pagando **500 monedas** *(todos arrancan con **1,000 🪙** iniciales en cada grupo)*. |
-| `.cd` / `.cooldown` | Muestra tus tiradas disponibles, tiempo de recarga de `.r` y `.c`, y monedas en este grupo. |
-| `.anime <nombre>` · `.manga <nombre>` | Busca una obra en AniList (por nombre, idioma o apodo) y muestra sus personajes con rareza y **quién los tiene en el grupo o si están libres**. También puedes preguntárselo a Mei mencionándola. |
-| `.inv` / `.coleccion` `[rareza]` | Lista tus cartas numeradas del grupo y tu saldo (filtro opcional: `comun`, `raro`, `epico`, `legendario`, `mitico`). |
-| `.card <nº>` | Muestra la foto y ficha completa de tu carta. |
+| `.r` | Lanza **3 cartas únicas** del grupo con probabilidad ponderada (**recarga cada 15 min**, expiran en **30 min**). |
+| `.c` *(respondiendo a la carta)* | Reclamo gratis (**1 cada 15 min**; los primeros **2 min** son exclusivos de quien tiró `.r`). |
+| `.cpay` *(respondiendo a la carta)* | Reclama **sin cooldown** por **500 monedas** *(todos inician con **1,000 🪙** en cada grupo)*. |
+| `.daily` | Misión diaria con recompensa ponderada de **500 a 10,000 monedas** (reinicio diario **5:00 AM VET / UTC-4**). |
+| `.cd` / `.cooldown` | Muestra tiradas disponibles, tiempos de recarga de `.r` y `.c`, y saldo actual. |
+| `.inv` / `.coleccion` `[rareza] [página]` | Inventario paginado con desglose por rareza (`comun`, `raro`, `epico`, `legendario`, `mitico`). |
+| `.card <nº>` | Muestra la ficha completa e imagen enmarcada de tu carta. |
+| `.anime <nombre>` · `.manga <nombre>` · `.juego <nombre>` | Consulta personajes en AniList, su rareza y **quién los tiene en el grupo o si están libres**. |
 | `.vender <nº>` | Vende la carta al bot por su valor base en monedas. |
-| `.vender <nº> @user <precio>` · `.comprar` | Ofrece tu carta a otro jugador (o a `@Mei`) a precio libre de **hasta 3x** (`≤ 3x`) el valor base. Expira en 60 s. |
-| `.trade @user <tu_nº> <su_nº>` · `.aceptar` | Intercambio atómico de cartas entre dos jugadores del grupo (incluye `@Mei`, que decide con criterio propio). Expira en 60 s. |
+| `.vender <nº> @user <precio>` · `.comprar` | Venta P2P (incluye `@Mei`) a precio libre de **hasta 3x** el valor base. Expira en 60 s. |
+| `.trade @user <tu_nº> <su_nº>` · `.aceptar` | Intercambio atómico en SQLite entre dos jugadores del grupo (incluye `@Mei`). Expira en 60 s. |
 
 <details>
-<summary><strong>Tabla de rarezas, probabilidades y valores (ranking real de comunidad AniList)</strong></summary>
+<summary><strong>Tabla de rarezas, probabilidades y valores (AniList)</strong></summary>
 
-| Rareza | Puntuación comunitaria (AniList) | Probabilidad aprox. | Valor base | Tope venta P2P (`≤ 3x`) |
-| --- | --- | ---: | ---: | ---: |
-| ⚪ **Común** | `< 600` | 30% | 50 🪙 | 150 🪙 |
-| 🔵 **Raro** | `600 – 1,799` | 35% | 150 🪙 | 450 🪙 |
-| 🟣 **Épico** | `1,800 – 4,999` | 23% | 400 🪙 | 1,200 🪙 |
-| 🟡 **Legendario** | `5,000 – 13,999` | 9% | 1,000 🪙 | 3,000 🪙 |
-| 🔴 **Mítico** | `14,000+` *(Top ~70 global)* | 3% | 2,500 🪙 | 7,500 🪙 |
+| Rareza | Estrellas | Puntuación comunitaria (AniList) | Probabilidad aprox. | Valor base | Tope venta P2P (`≤ 3x`) |
+| --- | --- | --- | ---: | ---: | ---: |
+| ⚪ **Común** | `★☆☆☆☆` | `< 500` | 30% | 50 🪙 | 150 🪙 |
+| 🔵 **Raro** | `★★☆☆☆` | `500 – 1,799` | 35% | 150 🪙 | 450 🪙 |
+| 🟣 **Épico** | `★★★☆☆` | `1,800 – 4,999` | 23% | 400 🪙 | 1,200 🪙 |
+| 🟡 **Legendario** | `★★★★☆` | `5,000 – 13,999` | 9% | 1,000 🪙 | 3,000 🪙 |
+| 🔴 **Mítico** | `★★★★★` | `14,000+` *(y `>= 9,000` favoritos)* | 3% | 2,500 🪙 | 7,500 🪙 |
 
 </details>
 
-### Administración y grupos
+<details>
+<summary><strong>Comandos de administración y moderación de grupos</strong></summary>
 
 | Comando | Permiso | Descripción |
 | --- | --- | --- |
 | `.admin` | Admin | Panel con chats autorizados/bloqueados, estado global de IA y lista de admins. |
 | `.ls` / `.admin ls` | Admin | Lista numerada de usuarios registrados. |
 | `.admin borraruser <nº\|user\|tel>` | Admin | Elimina el registro de un usuario. |
-| `.ban <@user\|user\|nº\|tel> <tiempo>` | Admin | Banea a un usuario del bot por tiempo flexible (`15m`, `2h`, `1d`, etc.). |
-| `.unban <@user\|user\|nº\|tel>` | Admin | Quita el baneo temporal antes de tiempo. |
-| `.admin quitar <nº\|tel\|@mención>` | Admin | Revoca permisos y bloquea `.start` *(si es un grupo, Mei se sale automáticamente)*. |
-| `.admin permitir <B#\|tel>` | Admin | Devuelve el permiso para volver a usar `.start`. |
+| `.ban <@user\|user\|nº\|tel> <tiempo>` | Admin | Banea del bot por tiempo flexible (`30s` a `30d`: ej. `15m`, `2h`, `1d`). |
+| `.unban <@user\|user\|nº\|tel>` | Admin | Levanta un baneo temporal antes de tiempo. |
+| `.kick <@user>` · `.add <tel>` | Admin | Expulsa o agrega participantes en grupos donde el bot es admin (protege al admin principal). |
+| `.admin quitar <nº\|tel\|@mención>` | Admin | Revoca permisos y bloquea `.start` *(si es un grupo, Mei sale automáticamente)*. |
+| `.admin permitir <B#\|tel>` | Admin | Restaura el permiso para volver a usar `.start`. |
 | `.iaoff` / `.iaon` | Admin | Pausa o reactiva la IA globalmente (stickers, descargas y cartas siguen activos). |
-| `.nocd [on\|off]` / `.admin nocd` | Admin | Activa o desactiva el modo sin enfriamiento en cartas (`.r` y `.c` ilimitados para pruebas). |
+| `.nocd [on\|off]` / `.admin nocd` | Admin | Activa o desactiva el modo sin enfriamiento en cartas para pruebas. |
 | `.admin add` / `.admin quitaradmin` | **Admin principal** | Delega o retira permisos de administrador a otro número. |
 
-Además, en los grupos autorizados Mei envía automáticamente mensajes de **bienvenida y despedida** con la foto de perfil de quien entra o sale.
+En grupos autorizados Mei también envía mensajes automáticos de bienvenida y despedida con la foto de perfil de quien entra o sale.
+
+</details>
 
 ---
 
-## IA persistente y memoria de grupo
+## IA, memoria y acciones autónomas
 
-- **Puente local sin dependencias:** [`scripts/gemini_web_bridge.py`](./scripts/gemini_web_bridge.py) escucha solo en `127.0.0.1:8085` autenticado con token `X-Mei-Bridge-Token` generado en cada arranque, mantiene sesión HTTPS *keep-alive* hacia Gemini Flash y rota cookies automáticamente en segundo plano.
-- **Aprendizaje local por grupo:** [`src/services/group-memory.ts`](./src/services/group-memory.ts) registra expresiones frecuentes (`group_style_memory`) y datos básicos mencionados por cada miembro (`user_memory_facts`) directamente en SQLite, descartando patrones de *prompt-injection* antes de inyectarlos al contexto.
-- **Conciencia del bot y juego autónomo humano:** Mei conoce sus propios comandos y participa en el juego de cartas como un miembro más del grupo (puede tirar `.r`, reclamar `.c`, mostrar su `.inv`/`.cd` o aceptar `.trade @Mei` cuando se lo pides en chat), y en grupos activos juega sola en intervalos aleatorios humanos (entre 15 min y 3 h, nunca mecánicamente cada 15 min; se pausa al instante con `.iaoff`).
+- **Puente local sin dependencias:** [`scripts/gemini_web_bridge.py`](./scripts/gemini_web_bridge.py) escucha solo en `127.0.0.1:8085` con autenticación por token `X-Mei-Bridge-Token` por arranque, soporta **Gemini Flash y Pro Web** con timeouts diferenciados y rota cookies en segundo plano sin bloquear chats.
+- **Memoria local por grupo:** [`src/services/group-memory.ts`](./src/services/group-memory.ts) guarda expresiones frecuentes y datos mencionados por cada usuario en SQLite, filtrando patrones de *prompt-injection* antes de incluirlos en el contexto.
+- **Acciones del bot desde chat natural:** [`src/services/mei-actions.ts`](./src/services/mei-actions.ts) permite que Mei ejecute comandos reales (cartas, recordatorios, `.auto`, descargas, stickers y moderación respetando permisos) cuando se lo piden en conversación, además de participar de forma orgánica en las tiradas del grupo (se pausa al instante con `.iaoff`).
 
 ---
 
-## Actualizar sin perder tus datos
+## Actualizar y verificar
 
-Tus usuarios, cartas, monedas, memoria de grupo, sesión de WhatsApp y `.env` viven en `runtime/` y `.env` (excluidos de Git). Para actualizar en Termux o Arch sin perder nada:
+Tus datos locales (`runtime/` y `.env`) están excluidos de Git. Para actualizar en Arch Linux o Termux sin perder tu colección ni tu sesión:
 
 ```bash
 git pull --ff-only
+npm ci --ignore-scripts   # solo si cambió package-lock.json
 ```
 
-Si cambió alguna dependencia de Node.js, ejecuta `npm ci --ignore-scripts` antes de volver a arrancar.
-
----
-
-## Verificación y seguridad
+Verificación local del proyecto:
 
 ```bash
 npm run typecheck       # TypeScript estricto (tsc --noEmit)
-npm run build           # Compilación a dist/
-npm test                # 46 pruebas unitarias, seguridad, gacha e integración FFmpeg
-npm run audit:security  # Auditoría de vulnerabilidades en dependencias de producción
+npm run build           # Compilación ESM a dist/
+npm test                # 74 pruebas en 14 suites (seguridad, gacha, automatización y FFmpeg)
+npm run audit:security  # Auditoría de dependencias de producción
 ```
 
-Consulta [`SECURITY.md`](./SECURITY.md) para el modelo de amenazas (STRIDE + OWASP Top 10 / LLM Top 10) y [`scripts/mei-bot.service`](./scripts/mei-bot.service) si deseas ejecutar Mei-Bot como servicio endurecido de `systemd --user` en Arch Linux.
+- **Servicio persistente en Arch Linux:** plantilla endurecida de `systemd --user` en [`scripts/mei-bot.service`](./scripts/mei-bot.service).
+- **Estado y licencia:** proyecto personal en **mantenimiento activo** (`v1.0.0`), sin licencia open-source formal por ahora (todos los derechos reservados). Para detalles de seguridad y amenazas, consulta [`SECURITY.md`](./SECURITY.md).

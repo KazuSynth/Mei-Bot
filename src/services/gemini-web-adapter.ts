@@ -117,7 +117,7 @@ export function createGeminiWebBridgeAdapter(
 
   return {
     getModelLabel(): string {
-      return 'Gemini Pro Web (Opcional · Auto-Fallback Flash)';
+      return 'Gemini Flash Web (Cookies Google)';
     },
 
     async sendChat(req) {

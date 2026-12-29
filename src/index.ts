@@ -71,7 +71,7 @@ async function bootstrapConfig(config: AppConfig): Promise<VaultPayload> {
 
   console.log('\n╔══════════════════════════════════════════════════════════════╗');
   console.log('║           ✨ Configuración inicial de Mei-Bot ✨             ║');
-  console.log('║          DeepSeek API · Sin contraseña de arranque           ║');
+  console.log('║        Gemini Flash Web · Sin contraseña de arranque         ║');
   console.log('╚══════════════════════════════════════════════════════════════╝\n');
 
   console.log('1) Número de WhatsApp administrador principal (para `.admin`, `.ls`, `.iaoff`, `.iaon`):');

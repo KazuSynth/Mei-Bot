@@ -63,7 +63,7 @@ load_allowed_env_vars() {
 }
 
 load_allowed_env_vars "${PROJECT_DIR}/.env"
-AI_PROVIDER="${MEI_AI_PROVIDER:-off}"
+AI_PROVIDER="${MEI_AI_PROVIDER:-gemini-web}"
 
 # Auto-start zero-dependency Python Gemini Web bridge ONLY when provider uses Gemini Web
 GEMINI_WEB_PY="$(command -v python3 || true)"

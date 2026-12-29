@@ -77,9 +77,9 @@ MODELS: dict[str, tuple[str, int, str]] = {
     "flash": ("fbb127bbb056c959", 1, "Gemini Flash (Gratis)"),
     "lite": ("cf41b0e0dd7d53e5", 6, "Gemini Flash Lite (Gratis)"),
 }
-PREFERRED_MODEL_KEY = os.environ.get("MEI_GEMINI_WEB_MODEL", "pro").strip().lower()
+PREFERRED_MODEL_KEY = os.environ.get("MEI_GEMINI_WEB_MODEL", "flash").strip().lower()
 if PREFERRED_MODEL_KEY not in MODELS:
-    PREFERRED_MODEL_KEY = "pro"
+    PREFERRED_MODEL_KEY = "flash"
 PRO_QUOTA_COOLDOWN_SEC = 1800  # 30 min fallback to Flash on real quota/empty-text failure
 PRO_FALLBACK_COOLDOWN_SEC = 180  # 3 min fallback on unknown non-transient Pro error
 

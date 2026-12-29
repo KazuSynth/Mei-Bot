@@ -14,13 +14,16 @@ const AiProviderSchema = z
   .optional()
   .transform((raw) => {
     const norm = (raw ?? '').trim().toLowerCase().replace(/_/g, '-');
-    if (!norm || norm === 'off' || norm === 'none' || norm === 'disabled' || norm === 'false') {
+    if (!norm || norm === 'gemini-web') {
+      return 'gemini-web' as const;
+    }
+    if (norm === 'off' || norm === 'none' || norm === 'disabled' || norm === 'false') {
       return 'off' as const;
     }
-    if (norm === 'deepseek' || norm === 'gemini-web' || norm === 'auto') {
+    if (norm === 'deepseek' || norm === 'auto') {
       return norm;
     }
-    return 'off' as const;
+    return 'gemini-web' as const;
   });
 
 const EnvSchema = z.object({

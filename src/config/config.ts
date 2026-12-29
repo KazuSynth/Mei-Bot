@@ -7,8 +7,14 @@ import type { LogLevel } from '../utils/logger.ts';
 
 const execFileAsync = promisify(execFile);
 
+export type AiProviderMode = 'off' | 'deepseek' | 'gemini-web' | 'auto';
+
 const EnvSchema = z.object({
   MEI_LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug']).default('info'),
+  MEI_AI_PROVIDER: z.enum(['off', 'deepseek', 'gemini-web', 'auto']).default('off'),
+  DEEPSEEK_API_KEY: z.string().trim().optional(),
+  MEI_DEEPSEEK_MODEL: z.string().trim().min(1).default('deepseek-chat'),
+  MEI_DEEPSEEK_BASE_URL: z.string().trim().min(1).default('https://api.deepseek.com'),
   MEI_GEMINI_WEB_URL: z.string().trim().min(1).default('http://127.0.0.1:8085'),
   MEI_GEMINI_WEB_TOKEN: z.string().trim().optional(),
   MEI_MAX_VIDEO_MB: z.coerce.number().int().min(5).max(80).default(35),
@@ -36,6 +42,10 @@ export interface AppConfig {
   readonly vaultPath: string;
   readonly dbPath: string;
   readonly logLevel: LogLevel;
+  readonly aiProvider: AiProviderMode;
+  readonly deepseekApiKey?: string;
+  readonly deepseekModel: string;
+  readonly deepseekBaseUrl: string;
   readonly geminiWebUrl: string;
   readonly geminiWebToken?: string;
   readonly maxVideoBytes: number;
@@ -81,6 +91,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, projectRoot = p
     vaultPath: resolve(dataDir, 'vault.enc.json'),
     dbPath: resolve(dataDir, 'mei-bot.sqlite'),
     logLevel: parsed.MEI_LOG_LEVEL,
+    aiProvider: parsed.MEI_AI_PROVIDER,
+    deepseekApiKey: parsed.DEEPSEEK_API_KEY || undefined,
+    deepseekModel: parsed.MEI_DEEPSEEK_MODEL,
+    deepseekBaseUrl: parsed.MEI_DEEPSEEK_BASE_URL,
     geminiWebUrl: parsed.MEI_GEMINI_WEB_URL,
     geminiWebToken: parsed.MEI_GEMINI_WEB_TOKEN || undefined,
     maxVideoBytes: parsed.MEI_MAX_VIDEO_MB * 1024 * 1024,

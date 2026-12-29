@@ -16,9 +16,17 @@ import {
   type VaultPayload,
 } from './security/vault.ts';
 import { AutomationService } from './services/automation-service.ts';
+import {
+  createDeepSeekAdapter,
+  createDisabledAiAdapter,
+  createFallbackAiAdapter,
+} from './services/deepseek-adapter.ts';
 import { GachaService } from './services/gacha-service.ts';
 import { GeminiChatService } from './services/gemini-service.ts';
-import { createGeminiWebBridgeAdapter } from './services/gemini-web-adapter.ts';
+import {
+  createGeminiWebBridgeAdapter,
+  type GeminiWebAdapter,
+} from './services/gemini-web-adapter.ts';
 import { MeiAutonomousPlayer } from './services/mei-autonomous-player.ts';
 import { StickerService } from './services/sticker-service.ts';
 import { VideoDownloaderService } from './services/video-downloader.ts';
@@ -63,7 +71,7 @@ async function bootstrapConfig(config: AppConfig): Promise<VaultPayload> {
 
   console.log('\n╔══════════════════════════════════════════════════════════════╗');
   console.log('║           ✨ Configuración inicial de Mei-Bot ✨             ║');
-  console.log('║     Gemini Web Persistente · Sin contraseña de arranque      ║');
+  console.log('║          DeepSeek API · Sin contraseña de arranque           ║');
   console.log('╚══════════════════════════════════════════════════════════════╝\n');
 
   console.log('1) Número de WhatsApp administrador principal (para `.admin`, `.ls`, `.iaoff`, `.iaon`):');
@@ -112,18 +120,54 @@ async function main(): Promise<void> {
 
   const savedConfig = await bootstrapConfig(config);
 
-  const webAdapter = createGeminiWebBridgeAdapter(config.geminiWebUrl, config.geminiWebToken);
-  const webHealth = await webAdapter.checkHealth();
-  if (webHealth.reachable && webHealth.ready) {
-    console.log(`🌐 Gemini Web (Puente Python) conectado y listo en ${config.geminiWebUrl}`);
-  } else if (webHealth.reachable) {
-    console.warn(
-      `⚠️ Puente Gemini Web en ${config.geminiWebUrl} responde pero no está listo: ${webHealth.error ?? 'revisa tus cookies en .env'}`,
-    );
+  let aiAdapter: GeminiWebAdapter;
+  if (config.aiProvider === 'off') {
+    aiAdapter = createDisabledAiAdapter();
+    console.log('🤖 IA desactivada (MEI_AI_PROVIDER=off) — stickers, videos, cartas y comandos activos.');
+  } else if (config.aiProvider === 'gemini-web') {
+    aiAdapter = createGeminiWebBridgeAdapter(config.geminiWebUrl, config.geminiWebToken);
+    const webHealth = await aiAdapter.checkHealth();
+    if (webHealth.reachable && webHealth.ready) {
+      console.log(`🌐 Gemini Web (Puente Python) conectado y listo en ${config.geminiWebUrl}`);
+    } else if (webHealth.reachable) {
+      console.warn(
+        `⚠️ Puente Gemini Web en ${config.geminiWebUrl} responde pero no está listo: ${webHealth.error ?? 'revisa tus cookies en .env'}`,
+      );
+    } else {
+      console.warn(
+        `⚠️ Puente Gemini Web no detectado en ${config.geminiWebUrl}. Revisa GEMINI_COOKIE_1PSID en .env.`,
+      );
+    }
   } else {
-    console.warn(
-      `⚠️ Puente Gemini Web no detectado en ${config.geminiWebUrl}. Asegúrate de tener GEMINI_COOKIE_1PSID en .env y arrancar con start-arch-sandbox.sh / start-termux.sh.`,
-    );
+    const deepseekAdapter = createDeepSeekAdapter({
+      apiKey: config.deepseekApiKey,
+      model: config.deepseekModel,
+      baseUrl: config.deepseekBaseUrl,
+    });
+
+    if (config.aiProvider === 'auto') {
+      const geminiFallback = createGeminiWebBridgeAdapter(
+        config.geminiWebUrl,
+        config.geminiWebToken,
+      );
+      aiAdapter = createFallbackAiAdapter(deepseekAdapter, geminiFallback, (reason) => {
+        logger.warn({ reason }, 'DeepSeek failed; falling back to Gemini Web bridge');
+      });
+    } else {
+      aiAdapter = deepseekAdapter;
+    }
+
+    const aiHealth = await aiAdapter.checkHealth();
+    if (aiHealth.ready) {
+      console.log(`🧠 Motor IA listo: ${aiAdapter.getModelLabel?.() ?? config.deepseekModel}`);
+      if (aiHealth.error) {
+        console.warn(`⚠️ Aviso IA: ${aiHealth.error}`);
+      }
+    } else {
+      console.warn(
+        `⚠️ Motor IA (${aiAdapter.getModelLabel?.() ?? config.deepseekModel}) no está listo: ${aiHealth.error ?? 'revisa DEEPSEEK_API_KEY en .env'}`,
+      );
+    }
   }
 
   const sandbox = new TempSandbox(config.tmpDir);
@@ -156,8 +200,9 @@ async function main(): Promise<void> {
 
   const geminiService = new GeminiChatService({
     db,
-    webClient: webAdapter,
+    webClient: aiAdapter,
     logger,
+    aiDisabledByConfig: config.aiProvider === 'off',
   });
 
   const stickerService = new StickerService({

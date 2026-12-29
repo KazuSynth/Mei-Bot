@@ -29,6 +29,7 @@ export interface GeminiWebHealth {
 export interface GeminiWebAdapter {
   sendChat(req: GeminiWebChatRequest): Promise<GeminiWebChatResponse>;
   checkHealth(): Promise<GeminiWebHealth>;
+  getModelLabel?(): string;
 }
 
 const BRIDGE_REQUEST_TIMEOUT_MS = 110_000;
@@ -115,6 +116,10 @@ export function createGeminiWebBridgeAdapter(
   };
 
   return {
+    getModelLabel(): string {
+      return 'Gemini Pro Web (Opcional · Auto-Fallback Flash)';
+    },
+
     async sendChat(req) {
       const payload = JSON.stringify({
         chat_id: req.chatId,

@@ -35,6 +35,16 @@ import {
 } from '../services/mei-actions.ts';
 import type { MeiAutonomousPlayer } from '../services/mei-autonomous-player.ts';
 import { MEI_MESSAGES } from '../services/mei-persona.ts';
+import {
+  formatAdminMenu,
+  formatAutomationsMenu,
+  formatCooldownMenu,
+  formatRemindersMenu,
+  formatRulesMenu,
+  formatSeriesSearchMenu,
+  formatStatusMenu,
+  formatUsersListMenu,
+} from '../services/menu-formatter.ts';
 import type { StickerService } from '../services/sticker-service.ts';
 import type { VideoDownloaderService } from '../services/video-downloader.ts';
 import { SlidingWindowLimiter } from '../utils/concurrency.ts';
@@ -876,16 +886,11 @@ export class MessageRouter {
       return `  • \`${formatUserIdLabel(b.userId)}\` — 🚫 baneado (${mins} min)`;
     });
 
-    return [
-      `👥 *Usuarios registrados (${users.length}):*`,
-      lines.length > 0 ? lines.join('\n') : '  _(ninguno registrado todavia)_',
-      ...(orphanLines.length > 0 ? ['', '🚫 *Otros baneos activos (30 min):*', ...orphanLines] : []),
-      '',
-      '📌 *Acciones sobre usuarios:*',
-      '• `.admin borraruser <nº | username | teléfono>` — Borra el username y quita su permiso de IA.',
-      '• `.ban <@usuario | username | nº | teléfono> <tiempo>` — Banea del bot por el tiempo que elijas (ej. `15m`, `2h`, `1d`).',
-      '• `.unban <@usuario | username | nº | teléfono>` — Quita el baneo temporal antes de tiempo.',
-    ].join('\n');
+    return formatUsersListMenu({
+      totalUsers: users.length,
+      userLines: lines,
+      orphanBanLines: orphanLines,
+    });
   }
 
   private resolveAdminTargetPhone(msg: IncomingBotMessage, targetArg: string): string | null {
@@ -1021,34 +1026,16 @@ export class MessageRouter {
       blockedLines.push(`  *B${i + 1}.* ${formatChatLabel(item.chatId, groupName)}`);
     }
 
-    return [
-      '🛡️ *Panel Admin — Mei*',
-      `🤖 *IA global:* ${this.gemini.isGlobalAiEnabled() ? 'Activa ✅' : 'Pausada ⏸️ (`.iaon` para reactivar)'}`,
-      `⚡ *Cartas sin CD (test):* ${this.gacha?.isNoCdMode() ? 'Activado ✅ (`.nocd off` para desactivar)' : 'Desactivado ❌ (`.nocd on` para activar)'}`,
-      `🧠 *Motor:* ${this.gemini.getActiveModelName()}`,
-      '',
-      '✅ *Chats con permiso activo:*',
-      authLines.length > 0 ? authLines.join('\n') : '  _(ninguno activo)_',
-      '',
-      '🚫 *Bloqueados (sin permiso de `.start`):*',
-      blockedLines.length > 0 ? blockedLines.join('\n') : '  _(ninguno bloqueado)_',
-      '',
-      `👑 *Admin principal:* ${principalAdmins.length > 0 ? principalAdmins.map((a) => `+${a}`).join(', ') : 'cuenta del bot'}`,
-      `🛡️ *Admins:* ${secondaryAdmins.length > 0 ? secondaryAdmins.map((a) => `+${a}`).join(', ') : 'ninguno'}`,
-      `👥 *Usuarios registrados:* ${registeredUsers.length}`,
-      '',
-      '📌 *Acciones:*',
-      '• `.ls` (o `.admin ls`) — Lista usuarios registrados para borrar su user o banear.',
-      '• `.admin borraruser <nº | username | teléfono>` — Borra un user registrado.',
-      '• `.ban <@usuario | username | nº | tel> <tiempo>` — Banea a un usuario por el tiempo elegido (`15m`, `2h`, `1d`).',
-      '• `.unban <@usuario | username | nº | tel>` — Quita un baneo temporal.',
-      '• `.iaoff` / `.iaon` — Detiene o reactiva la IA en todos los chats y grupos.',
-      '• `.nocd [on|off]` (o `.admin nocd`) — Activa/desactiva modo sin cooldown en cartas para testear.',
-      '• `.admin quitar <nº | teléfono | @mención>` — Quita permisos y bloquea `.start` (si es grupo, Mei se sale sola).',
-      '• `.admin permitir <B# | teléfono>` — Devuelve el permiso de usar `.start`.',
-      '• `.admin add <teléfono | @mención>` — Da admin a otra persona *(solo admin principal)*.',
-      '• `.admin quitaradmin <teléfono | @mención>` — Quita admin *(solo admin principal)*.',
-    ].join('\n');
+    return formatAdminMenu({
+      aiEnabled: this.gemini.isGlobalAiEnabled(),
+      noCdMode: Boolean(this.gacha?.isNoCdMode()),
+      activeModelName: this.gemini.getActiveModelName(),
+      authorizedLines: authLines,
+      blockedLines,
+      principalAdmins,
+      secondaryAdmins,
+      registeredUsersCount: registeredUsers.length,
+    });
   }
 
   private async handleGachaNoCdToggle(msg: IncomingBotMessage, rawArg: string): Promise<void> {
@@ -2492,16 +2479,18 @@ export class MessageRouter {
     const authCount = this.auth.listAuthorizedChats().length;
     const blockedCount = this.auth.listBlockedChats().length;
 
-    return [
-      '⚡ *Estado de Mei*',
-      `• En línea desde hace: ${hours}h ${mins}m`,
-      `• Memoria: ~${memMb} MB`,
-      `• Chats activos: ${authCount} | Bloqueados: ${blockedCount}`,
-      `• IA global: ${this.gemini.isGlobalAiEnabled() ? 'Activa ✅' : 'Pausada ⏸️'}`,
-      `• Motor IA: ${this.gemini.getActiveModelName()}`,
-      `• Charla continua aquí: ${chatActive ? 'Activa 💬' : 'En pausa 💤'}`,
-      `• FFmpeg: ${bins.ffmpeg.available ? '✅' : '❌'} | yt-dlp: ${bins.ytDlp.available ? '✅' : '⚠️'}`,
-    ].join('\n');
+    return formatStatusMenu({
+      uptimeHours: hours,
+      uptimeMins: mins,
+      memoryMb: memMb,
+      authorizedCount: authCount,
+      blockedCount,
+      aiEnabled: this.gemini.isGlobalAiEnabled(),
+      activeModelName: this.gemini.getActiveModelName(),
+      chatActive,
+      ffmpegAvailable: bins.ffmpeg.available,
+      ytDlpAvailable: bins.ytDlp.available,
+    });
   }
 
   private async handleGachaRollCommand(msg: IncomingBotMessage): Promise<void> {
@@ -2780,14 +2769,25 @@ export class MessageRouter {
         return `${rarity.emoji} *${card.name}* (${rarity.label} · ${card.value.toLocaleString('en-US')} 🪙) — ${ownerLabel}`;
       });
 
+      const typeIcon =
+        result.mediaType === 'GAME' ? '🎮' : result.mediaType === 'MANGA' ? '📖' : '📺';
+      const typeBold =
+        result.mediaType === 'GAME'
+          ? '𝗝𝗨𝗘𝗚𝗢 𝗚𝗔𝗖𝗛𝗔'
+          : result.mediaType === 'MANGA'
+            ? '𝗠𝗔𝗡𝗚𝗔'
+            : '𝗔𝗡𝗜𝗠𝗘';
+
       await msg.replyText(
-        [
-          `${typeLabel} disponible en cartas ✅`,
-          `🎬 ${titleLine}`,
-          `🃏 *Mostrando:* ${totalSummary} · 🟢 *Libres:* ${freeCount} · 🔒 *Reclamados aquí:* ${ownedCount}`,
-          '',
-          ...charLines,
-        ].join('\n'),
+        formatSeriesSearchMenu({
+          typeIcon,
+          typeBold,
+          titleLine,
+          totalSummary,
+          freeCount,
+          ownedCount,
+          characterLines: charLines,
+        }),
       );
     } finally {
       await msg.sendTyping(false);
@@ -2831,13 +2831,13 @@ export class MessageRouter {
       : `🎁 *Misión diaria (\`.daily\`):* Ya cobrada — Reinicia en *${formatDurationCompact(cd.dailyResetInMs)}* (5:00 AM VET)`;
 
     await msg.replyText(
-      [
-        `⏱️ *Enfriamiento de ${username} (este grupo)*`,
-        rollLine,
-        claimLine,
-        dailyLine,
-        `🪙 *Monedas aquí:* ${cd.coins.toLocaleString('en-US')}`,
-      ].join('\n'),
+      formatCooldownMenu({
+        username,
+        rollStatus: rollLine,
+        claimStatus: claimLine,
+        dailyStatus: dailyLine,
+        coins: cd.coins,
+      }),
     );
   }
 
@@ -3522,19 +3522,11 @@ export class MessageRouter {
     // `.reglas` or `.reglas ls` -> list active rules
     if (!trimmed || ['ls', 'list', 'lista', 'ver'].includes(trimmed.toLowerCase())) {
       const rules = this.automation.listAdminRules(msg.isGroup ? msg.chatId : undefined);
-      const lines = [
-        `📜 *Reglas automáticas activas (${rules.length}):*`,
-        ...(rules.length > 0
-          ? rules.map((r) => `  • ${formatAdminRuleSummary(r, resolveLabel)}`)
-          : ['  _(ninguna regla configurada todavía)_']),
-        '',
-        '📌 *Cómo crear reglas (o dímelo hablando normal como admin):*',
-        '• `.regla limite .yt 3 1d ban 1h` _(o añade `@usuario` / username al final)_',
-        '• `.regla insultos ban 30m` _(o `kick`)_',
-        '• `.regla palabra "spam" ban 1h`',
-        '• `.regla borrar <id>`',
-      ];
-      await msg.replyText(lines.join('\n'));
+      await msg.replyText(
+        formatRulesMenu({
+          ruleLines: rules.map((r) => formatAdminRuleSummary(r, resolveLabel)),
+        }),
+      );
       return;
     }
 
@@ -3945,23 +3937,16 @@ export class MessageRouter {
 
     const pending = this.automation.listUserReminders(canonicalUserId);
     const now = this.gemini.getNow();
-    if (pending.length === 0) {
-      await msg.replyText(
-        `⏰ *${username}*, no tienes recordatorios pendientes.\nUsa \`.recordar cd\` o \`.recordar 15m mensaje\`.`,
-      );
-      return;
-    }
-
-    const lines = [
-      `⏰ *Tus recordatorios pendientes (${pending.length}):*`,
-      ...pending.map((r) => {
-        const left = Math.max(1000, r.fireAt - now);
-        return `  • *#${r.id}* (en *${formatDurationCompact(left)}*) — ${r.message}`;
+    await msg.replyText(
+      formatRemindersMenu({
+        username,
+        items: pending.map((r) => ({
+          id: r.id,
+          inDuration: formatDurationCompact(Math.max(1000, r.fireAt - now)),
+          message: r.message,
+        })),
       }),
-      '',
-      'Para cancelar uno: `.recordatorios borrar <id>`',
-    ];
-    await msg.replyText(lines.join('\n'));
+    );
   }
 
   private detectVideoPlatformFromUrl(rawUrl: string): VideoPlatform | null {
@@ -3999,22 +3984,11 @@ export class MessageRouter {
       const list = isAdmin
         ? this.automation.listUserAutomations({ chatId: msg.chatId })
         : this.automation.listUserAutomations({ chatId: msg.chatId, ownerUserId: canonicalUserId });
-      const lines = [
-        `🔁 *Bucles y automatizaciones activas (${list.length}):*`,
-        ...(list.length > 0
-          ? list.map((a) => `  • ${formatUserAutomationSummary(a, resolveLabel)}`)
-          : ['  _(ninguno activo todavía)_']),
-        '',
-        '📌 *Ejemplos (o pídemelo hablando normal):*',
-        '• `.auto tiradas [duración] [reclamar]` _(ej. `.auto tiradas 7d reclamar`)_',
-        '• `.auto cd [duración]` _(te avisa cada vez que vuelva tu `.r` o `.c`)_',
-        '• `.auto cada <intervalo> [duración] <mensaje>` _(ej. `.auto cada 2h tomar agua`)_',
-        '• `.auto cmd r 2m remind_cd all` _(2 min tras cada `.r` te recuerda el CD)_',
-        '• `.auto cmd c 0 run_command inv` _(tras cada `.c` te muestra tu `.inv`)_',
-        '• `.auto parar` _(cancela todas tus automatizaciones en este chat)_',
-        '• `.auto borrar <id>`',
-      ];
-      await msg.replyText(lines.join('\n'));
+      await msg.replyText(
+        formatAutomationsMenu({
+          automationLines: list.map((a) => formatUserAutomationSummary(a, resolveLabel)),
+        }),
+      );
       return;
     }
 

@@ -69,6 +69,7 @@ export interface GeminiServiceOptions {
   webClient: GeminiWebAdapter;
   logger: Logger;
   now?: () => number;
+  aiDisabledByConfig?: boolean;
 }
 
 export class GeminiChatService {
@@ -76,16 +77,18 @@ export class GeminiChatService {
   private readonly webClient: GeminiWebAdapter;
   private readonly logger: Logger;
   private readonly now: () => number;
+  private readonly aiDisabledByConfig: boolean;
 
   constructor(options: GeminiServiceOptions) {
     this.db = options.db;
     this.webClient = options.webClient;
     this.logger = options.logger;
     this.now = options.now ?? (() => Date.now());
+    this.aiDisabledByConfig = Boolean(options.aiDisabledByConfig);
   }
 
   getActiveModelName(): string {
-    return 'Gemini Pro Web (Persistente · Auto-Fallback Flash)';
+    return this.webClient.getModelLabel?.() ?? 'DeepSeek API (deepseek-chat)';
   }
 
   /**
@@ -202,6 +205,9 @@ export class GeminiChatService {
   }
 
   isGlobalAiEnabled(): boolean {
+    if (this.aiDisabledByConfig) {
+      return false;
+    }
     return this.db.isAiEnabled();
   }
 
@@ -323,7 +329,10 @@ export class GeminiChatService {
       updatedAt: timestamp,
     });
 
-    this.logger.debug({ chatId, hasMeta: Boolean(response.metadata) }, 'Gemini Web turn completed');
+    this.logger.debug(
+      { chatId, model: this.getActiveModelName(), hasMeta: Boolean(response.metadata) },
+      'AI chat turn completed',
+    );
     return sanitizedReply;
   }
 

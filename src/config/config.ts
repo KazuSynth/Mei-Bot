@@ -9,9 +9,23 @@ const execFileAsync = promisify(execFile);
 
 export type AiProviderMode = 'off' | 'deepseek' | 'gemini-web' | 'auto';
 
+const AiProviderSchema = z
+  .string()
+  .optional()
+  .transform((raw) => {
+    const norm = (raw ?? '').trim().toLowerCase().replace(/_/g, '-');
+    if (!norm || norm === 'off' || norm === 'none' || norm === 'disabled' || norm === 'false') {
+      return 'off' as const;
+    }
+    if (norm === 'deepseek' || norm === 'gemini-web' || norm === 'auto') {
+      return norm;
+    }
+    return 'off' as const;
+  });
+
 const EnvSchema = z.object({
   MEI_LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug']).default('info'),
-  MEI_AI_PROVIDER: z.enum(['off', 'deepseek', 'gemini-web', 'auto']).default('off'),
+  MEI_AI_PROVIDER: AiProviderSchema,
   DEEPSEEK_API_KEY: z.string().trim().optional(),
   MEI_DEEPSEEK_MODEL: z.string().trim().min(1).default('deepseek-chat'),
   MEI_DEEPSEEK_BASE_URL: z.string().trim().min(1).default('https://api.deepseek.com'),
